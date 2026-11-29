@@ -15,6 +15,7 @@ GRPO against GFlowNet fine-tuning (trajectory balance) for self-correction. A la
 - Preliminary Phase 1 in one free Kaggle session: [`docs/kaggle-prelim.md`](docs/kaggle-prelim.md)
 - Sub-trajectory balance pilot, the PI's next step: [`docs/subtb-pilot.md`](docs/subtb-pilot.md)
 - The full sub-trajectory balance run, every setting and its launch on SageMaker AI: [`docs/subtb-full-run.md`](docs/subtb-full-run.md)
+- A fix test on the model's own errors, located by resampling the model: [`docs/own-errors-test.md`](docs/own-errors-test.md)
 
 ## Quick start
 
