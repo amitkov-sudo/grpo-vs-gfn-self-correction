@@ -98,9 +98,18 @@ def test_sampled_summary_counts_pass_at_k_and_majority_vote_per_start():
             {"id": 1, "kind": c, "gold": 10.0, "pred": 10.0, "correct": True, "doubt": False},
             {"id": 2, "kind": c, "gold": 10.0, "pred": 9.0, "correct": False, "doubt": False},
             {"id": 2, "kind": c, "gold": 10.0, "pred": 10.0, "correct": True, "doubt": False}]
+    rows[0]["text"], rows[1]["text"] = " Wait, 12 - 2 = 10.\nSo 10.", " So 11."
+    rows[1]["doubt_broad"] = True
     s = T.sampled_summary(rows, 2)
     assert s == {"fix_rate_sampled": 0.25, "fix_pass_at_2": 0.5, "fix_vote_at_2": 0.5,
-                 "clean_right_sampled": 0.75, "clean_vote_at_2": 0.5, "false_alarm_rate_sampled": 0.25}
+                 "distinct_openers_wrong": 0.75, "distinct_answers_wrong": 1.0,
+                 "clean_right_sampled": 0.75, "clean_vote_at_2": 0.5, "false_alarm_rate_sampled": 0.25,
+                 "false_alarm_rate_sampled_broad": 0.0, "distinct_openers_clean": 0.5, "distinct_answers_clean": 0.75}
+
+
+def test_opening_line_takes_the_first_non_empty_line():
+    assert T.opening_line("\n  Wait,  12 - 2 = 10.\nSo 10.") == "Wait, 12 - 2 = 10."
+    assert T.opening_line("") == "" and T.opening_line("x" * 100) == "x" * 80
 
 
 def test_majority_vote_breaks_ties_by_first_answer_and_skips_answers_without_a_number():
@@ -261,7 +270,24 @@ def test_over_budget_counts_the_next_step_its_evaluation_and_the_final_one():
     assert not T.over_budget(1000.0, 1140.0, [500.0, 10.0, 20.0, 30.0], 100.0, False)  # slowest of the last three
 
 
-def run_main(monkeypatch, tmp_path, stop_when):
+def test_dense_early_evaluations_are_light_and_save_checkpoints(monkeypatch, tmp_path):
+    recs = []
+    evals, stopped, n_steps, saved = run_main(monkeypatch, tmp_path, lambda times: False, records=recs,
+                                              extra=["--save-checkpoints", "--eval-dense-until", "1",
+                                                     "--eval-dense-every", "1"])
+    assert evals == [(0, False), (1, False), (2, True)]
+    assert [r["eval"]["light"] for r in recs if "eval" in r] == [False, True, False]
+    assert [os.path.basename(p) for p in saved] == ["checkpoint-step1", "adapter"]
+
+
+def test_checkpoints_are_saved_at_periodic_evaluations_only(monkeypatch, tmp_path):
+    evals, stopped, n_steps, saved = run_main(monkeypatch, tmp_path, lambda times: False,
+                                              extra=["--save-checkpoints", "--eval-every", "1"])
+    assert evals == [(0, False), (1, False), (2, True)] and n_steps == 2
+    assert [os.path.basename(p) for p in saved] == ["checkpoint-step1", "adapter"]
+
+
+def run_main(monkeypatch, tmp_path, stop_when, extra=(), records=None):
     """train.main on the CPU with every model call faked; over_budget answers stop_when(step_times)."""
     saved = []
 
@@ -274,15 +300,18 @@ def run_main(monkeypatch, tmp_path, stop_when):
             saved.append(path)
 
     monkeypatch.setattr(T, "load_model", lambda a, device: (FakeModel(), _CharTok(), torch.float32, []))
-    monkeypatch.setattr(T, "evaluate", lambda model, tok, a, eos_ids, device, step, out_dir, final=None:
-                        {"step": step, "final": step == a.steps if final is None else final, "t_eval": 1.0})
+    monkeypatch.setattr(T, "evaluate", lambda model, tok, a, eos_ids, device, step, out_dir, final=None, light=False:
+                        {"step": step, "final": step == a.steps if final is None else final, "light": light,
+                         "t_eval": 1.0})
     monkeypatch.setattr(T, "Starts", lambda a: SimpleNamespace(next=lambda n: []))
     monkeypatch.setattr(T, "sample_batch", lambda *args: [])
     monkeypatch.setattr(T, "train_step_fitting_memory", lambda *args: {})
     monkeypatch.setattr(T, "step_stats", lambda jobs: {})
     monkeypatch.setattr(T, "over_budget", lambda elapsed, budget, step_times, eval_time, nxt: stop_when(step_times))
-    out_dir = T.main(["--smoke", "--task", "fix", "--max-hours", "1", "--out", str(tmp_path)])   # two steps
+    out_dir = T.main(["--smoke", "--task", "fix", "--max-hours", "1", "--out", str(tmp_path), *extra])   # two steps
     recs = [json.loads(line) for line in open(os.path.join(out_dir, "log.jsonl"))]
+    if records is not None:
+        records.extend(recs)
     evals = [(r["eval"]["step"], r["eval"]["final"]) for r in recs if "eval" in r]
     stopped = [r["stopped_early"]["after_step"] for r in recs if "stopped_early" in r]
     return evals, stopped, sum("step" in r for r in recs), saved
@@ -519,3 +548,90 @@ def test_subtb_step_skips_an_update_when_no_answer_has_two_stopping_points(model
     stats = T.train_step_subtb(model, opt, params, [stop_only, dict(stop_only)], a, CPU, pad_id=0,
                                eos_ids=[STOP_ID], tok=_TinyTok(), step=1)
     assert stats["skipped"] and all(torch.equal(b, p) for b, p in zip(before, params))
+
+
+# ------------------------------------------------------------------------------------------ options added on 29 Nov
+def test_lora_target_list_names():
+    assert T.lora_target_list("attention") == ["q_proj", "k_proj", "v_proj", "o_proj"]
+    assert T.lora_target_list("all") == T.LORA_TARGETS
+    assert T.lora_target_list("q_proj, v_proj") == ["q_proj", "v_proj"]
+    a = T.parse_args(["--lora-rank", "64", "--lora-targets", "attention", "--lora-dropout", "0.1"])
+    assert a.lora_alpha == 128.0 and a.lora_targets == ["q_proj", "k_proj", "v_proj", "o_proj"]
+    assert T.parse_args(["--lora-rank", "64", "--lora-alpha", "16"]).lora_alpha == 16.0
+
+
+def _starts_args(**kw):
+    return SimpleNamespace(task="fix", steps=20, prompts=8, seed=0, **kw)
+
+
+def test_misread_first_starts_take_misread_whenever_the_problem_allows_it():
+    a = _starts_args(wrong_kind="misread-first")
+    s = T.Starts(a)
+    wrong = [it for it in s.items if it["kind"] == "wrong"]
+    assert wrong and all(it["edit"] in ("misread", "bump") for it in wrong)
+    edited = {it["question"]: it for it in T.data.edited_items(T.data.load_gsm8k("train"), n=20 * 8 + 64, seed=0)}
+    for it in wrong:
+        assert it["edit"] == ("misread" if "misread" in edited[it["question"]]["starts"] else "bump")
+    assert s.edit_counts["misread"] > s.edit_counts.get("bump", 0)
+    assert sum(s.edit_counts.values()) == 20 * 8 and s.edit_counts["clean"] == 80
+
+
+def test_starts_without_the_reward_demos_match_across_methods():
+    demos = {q for q, _, _ in T.reward_demos(3)}
+    subtb = T.Starts(_starts_args(exclude_reward_demos=True, reward_shots=3))
+    grpo = T.Starts(_starts_args(exclude_reward_demos=True))
+    assert not demos & {it["question"] for it in subtb.items}
+    assert [it["start"] for it in subtb.items] == [it["start"] for it in grpo.items]
+
+
+def test_auc_within_compares_answers_to_the_same_problem_only():
+    jobs = [{"group": 0, "true_reward": 1.0, "v": -1.0}, {"group": 0, "true_reward": 0.0, "v": -2.0},
+            {"group": 1, "true_reward": 1.0, "v": -9.0}, {"group": 1, "true_reward": 0.0, "v": -8.0},
+            {"group": 2, "true_reward": 0.0, "v": 0.0}]
+    assert T.auc_within(jobs, lambda j: j["v"]) == 0.5           # one win, one loss; group 2 has no pair
+    assert T.auc([-1.0, -9.0], [-2.0, -8.0, 0.0]) == pytest.approx(2 / 6)
+    assert T.auc_within(jobs[4:], lambda j: j["v"]) is None
+
+
+def test_forced_prior_reads_the_reward_log_prob_of_the_forced_tokens():
+    mk = lambda kind, nudged, n_forced, vals: {"item": {"kind": kind}, "nudged": nudged, "start": 3,  # noqa: E731
+                                               "prompt": [0] * (3 + n_forced), "ref_tok": torch.tensor(vals)}
+    jobs = [mk("wrong", True, 1, [-8.0, -1.0]), mk("wrong", True, 1, [-6.0, -2.0]), mk("wrong", False, 0, [-1.0]),
+            mk("clean", True, 1, [-10.0, -3.0])]
+    assert T.forced_prior(jobs, "wrong") == -7.0 and T.forced_prior(jobs, "clean") == -10.0
+    assert T.forced_prior(jobs[2:3], "wrong") is None
+
+
+def test_readout_reads_the_untuned_models_number_after_the_answer_words(monkeypatch):
+    seen = {}
+
+    class Model:
+        class _Off:
+            def __enter__(self):
+                seen["adapter_off"] = True
+
+            def __exit__(self, *exc):
+                seen["adapter_off_done"] = True
+
+        def disable_adapter(self):
+            return self._Off()
+
+    def fake_generate(model, tok, seqs, max_new, a, eos_ids, device, greedy=False, temperature=None):
+        seen["seqs"], seen["greedy"], seen["max_new"] = seqs, greedy, max_new
+        return [enc(" 10."), enc(" so 9")] if seen.get("adapter_off") and not seen.get("adapter_off_done") else []
+
+    monkeypatch.setattr(T, "generate", fake_generate)
+    a = SimpleNamespace(answer_template=" The answer is {}.")
+    got = T.readout_answers(Model(), _TinyTok(), a, [STOP_ID], CPU, [enc("Q="), enc("R=")],
+                            [enc("11. So") + [STOP_ID], enc("10")])
+    assert got == [10.0, 9.0] and seen["greedy"] and seen["max_new"] == T.READOUT_TOKENS
+    assert seen["seqs"][0] == enc("Q=") + enc("11. So") + enc(" The answer is")     # the stop token is dropped
+
+
+def test_rest_sc_items_respect_the_cap():
+    a = SimpleNamespace(eval_all_sc_n=3)
+    items = T.rest_sc_items(a)
+    assert len(items) == 6 and {it["kind"] for it in items} == {"wrong", "clean"}
+    test, _ = T.data.sc_split()
+    assert not {it["question"] for it in items} & {t["question"] for t in test}
+    assert len(T.rest_sc_items(SimpleNamespace())) == 2 * 209

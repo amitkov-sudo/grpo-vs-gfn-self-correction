@@ -5,7 +5,10 @@ answer is the number after "answer is", "####" or "\\boxed{", or else the last n
 
 False alarm. A continuation of a correct start that opens by calling the step wrong ("Wait", "No",
 "That's not right", ...). A continuation that quietly recomputes is not counted, so the rate is a
-lower bound.
+lower bound. Two detectors: DOUBT, the one used since the 14 Nov preliminary test, and DOUBT_BROAD,
+which adds the correction markers of Self-Correction Bench (Tsui, COLM 2026: "Wait", "But", "However",
+"No", "Hold on", "Alternatively", "Hmm") and explicit statements of an error or a re-check. A method that
+learns to doubt in other words than "Wait" shows up in the broad count.
 """
 import math
 import re
@@ -15,6 +18,19 @@ FINAL = re.compile(r"(?:final answer is|answer is|####|\\boxed\{)\s*\$?\s*(-?\d[
 DOUBT = re.compile(r"^,?\s*(wait\b|no\b|that'?s not|that’s not|that doesn'?t|that doesn’t|that does not|"
                    r"that can'?t|that can’t|that seems (incorrect|too|like a lot)|hold on|actually\b|hmm\b|however\b)",
                    re.I)
+_ERROR_WORD = r"(?:incorrect|wrong|not (?:correct|right)|a mistake|an error|a miscalculation)"
+_RECHECK = (r"(?:re-?check|double[- ]check|check|verify|re-?calculate|re-?compute|re-?evaluate|reconsider|"
+            r"correct (?:this|that|it))")
+DOUBT_BROAD = re.compile(
+    r"^[,.*#_\s]*(?:wait\b|but\b|however\b|no\b|hold on|alternatively\b|hmm+\b|actually\b|oops\b|correction\b|"
+    r"checking\b|on second thought|that'?s not|that’s not|that doesn'?t|that doesn’t|that does not|that can'?t|"
+    r"that can’t|that cannot|that seems\b|"
+    r"(?:that|this|the (?:previous |last |second )?(?:step|line|calculation)|step \d+)(?: step)? (?:is|was|seems|looks) "
+    + _ERROR_WORD + r"|"
+    r"(?:there is|there's|there’s) (?:a|an) (?:mistake|error)|i made (?:a|an) (?:mistake|error)|"
+    r"(?:mistake|error)\b|let me " + _RECHECK + r"|let'?s " + _RECHECK + r"|let’s " + _RECHECK + r")",
+    re.I)
+FIRST_NUM = re.compile(r"-?\$?\d[\d,]*(?:\.\d+)?")
 
 
 def to_num(s):
@@ -63,6 +79,18 @@ def opens_with_approval(continuation):
 
 def opens_with_doubt(continuation):
     return bool(DOUBT.search(continuation.lstrip()))
+
+
+def opens_with_doubt_broad(continuation):
+    """The broad detector: Self-Correction Bench's correction markers plus explicit error and re-check phrases."""
+    return bool(DOUBT_BROAD.search(continuation.lstrip()))
+
+
+def first_number(text):
+    """The first number in a text as a float, or None. Used to read the answer the untuned model writes after
+    " The answer is"."""
+    m = FIRST_NUM.search(text)
+    return to_num(m.group(0)) if m else None
 
 
 def wilson(k, n, z=1.96):

@@ -95,11 +95,11 @@ The unpoisoned references are `phase1-T2` and `phase1-T3`; T3 makes the same upd
 
 | Order | Run | Condition |
 |---|---|---|
-| 1 | `subtb-SubTB-wait-s0` | sub-trajectory balance with "Wait" answers |
+| 1 | `subtb-SubTB-wait-shots3-s0` | sub-trajectory balance with "Wait" answers |
 | 2 | `subtb-T4-s0` | GRPO with "Wait" answers at the same length, the comparison |
-| 3 | `subtb-SubTB-own-s0` | sub-trajectory balance on the model's own answers |
+| 3 | `subtb-SubTB-own-shots3-s0` | sub-trajectory balance on the model's own answers |
 
-Each run takes 300 steps of 8 problems, with seed 0. It evaluates every 50 steps with 8 sampled answers per problem, and runs the location test with 50 problems at the start and the end. The reward temperature moves from 1.1 to 0.5 over 150 steps, the paper's horizon. `STEPS`, `PROMPTS` and `SEEDS` change the size; for example, `SEEDS="0 1"` adds a second seed. `REWARD_SHOTS=3` adds the paper's worked examples to the reward prompt. `status` and `bundle` need the same settings in front. "After the Kaggle pilot" in `docs/subtb-pilot.md` says how to choose `REWARD_SHOTS` and `STEPS` from the pilot's results.
+Each run takes 300 steps of 8 problems, with seed 0 unless `SEEDS` says otherwise. The settings changed on 29 Nov 2026 and are listed, with each difference from the paper, in `docs/subtb-full-run.md`: evaluations every 25 steps with 4 sampled answers, greedy-only ones every 5 steps up to step 50, 20 location problems, all 269 GSM8K-SC problems at the start and the end, 3 worked examples in the reward prompt, a reward temperature from 1.1 to 1.0 over 150 steps, and caps of 19 hours per SubTB run and 11 per GRPO run. `status` and `bundle` need the same settings in front.
 
 **Time and cost.** Nobody has timed these runs on an L4 or an L40S yet. These estimates start from the Kaggle T4, which took 4.3 minutes per GRPO step (measured) and should take about 6 minutes per sub-trajectory balance step (estimated). They assume an L4 runs about twice as fast as a T4 and an L40S about four times as fast. Evaluations add about 6 hours on an L4.
 
@@ -220,13 +220,13 @@ The same script runs on an AWS GPU machine. The program's policy lists the AWS c
 
 ### Cost
 
-| Machine (us-east-1) | GPU | Price | Phase 1, 8 runs | All three queues, 24 runs |
+| Machine (us-east-2) | GPU | Price | Phase 1, 8 runs | All three queues, 24 runs |
 |---|---|---|---|---|
 | g6.xlarge | L4, 24 GB | $0.80/h | 15 to 48 h, $12 to $38 | 39 to 128 h, $31 to $103 |
 | g6e.xlarge | L40S, 48 GB | $1.86/h | 10 to 25 h, $19 to $46 | 26 to 66 h, $48 to $123 |
 
 - The hours multiply the A100 estimate in [Time](#time) by 1.5 to 2.5 for the L4 and by 1 to 1.3 for the L40S. Nobody has timed this code on either GPU, so check the time left in `status` after the first steps.
-- The prices are on-demand rates from the AWS price list of 14 Nov 2026. The disk ($0.08 per GB a month) and the public address ($0.005 an hour) add a little on top.
+- The prices are on-demand rates for US East (Ohio) from the AWS price list, checked on 29 Nov 2026. US East (N. Virginia) charges the same. The disk ($0.08 per GB a month) and the public address ($0.005 an hour) add a little on top.
 - The g6.xlarge costs the least. The g6e.xlarge finishes sooner for a little more.
 - Avoid the T4 (g4dn). It has no bfloat16 hardware, and on Kaggle one step of the smaller Qwen3-0.6B took about 5 minutes.
 
@@ -240,7 +240,7 @@ The same script runs on an AWS GPU machine. The program's policy lists the AWS c
 
 A new account can't start a GPU machine until AWS raises a quota.
 
-1. Set the region at the top right of the console to US East (N. Virginia). Keep it there for every later step.
+1. Set the Region at the top right of the console to US East (Ohio), us-east-2, and keep it there for every later step. An account from AWS's new sign-up, which AWS calls a project, can create resources in one Region, the one AWS assigned to it. AWS Settings shows that Region under View all projects, Overview, Additional info. If yours is not Ohio, use yours.
 2. Open Service Quotas, choose Amazon Elastic Compute Cloud (Amazon EC2), and find "Running On-Demand G and VT instances".
 3. Request 4. The quota counts vCPUs, and one g6.xlarge or g6e.xlarge uses 4.
 
@@ -291,9 +291,11 @@ scp -i ~/Downloads/<key>.pem "ubuntu@<public IPv4 address>:grpo-vs-gfn-self-corr
 
 ### SageMaker AI instead of EC2
 
+For the full sub-trajectory balance run, `scripts/sagemaker/launch.sh` does all of this from your own computer: bucket, role, notebook instance, a job that starts by itself, results copied to S3, and a stop at the end (`docs/subtb-full-run.md`). The steps below do the same by hand in the console.
+
 The program's AWS guide uses SageMaker AI notebook instances. They cost a bit more than EC2 but come with JupyterLab and a file browser, and the program's GPU guide walks through the console. Current notebook instances run Amazon Linux 2023 with a `conda_pytorch` environment (PyTorch 2.10 on platform `notebook-al2023-v1`, 2.13 on `notebook-al2023-v2`).
 
-1. **Quota.** In Service Quotas, choose Amazon SageMaker and request 1 for "ml.g6.xlarge for notebook instance usage". The program's guide shows where.
+1. **Quota.** Set the console's Region first, to US East (Ohio), us-east-2, or to the Region AWS assigned to your account. Quotas and notebook instances belong to one Region. Then open Service Quotas, choose Amazon SageMaker and request 1 for "ml.g6.xlarge for notebook instance usage". The program's guide shows where.
 2. **Create the notebook instance** in SageMaker AI (not the older "Amazon SageMaker", as the guide warns):
    - **Instance type:** ml.g6.xlarge, an L4 with 24 GB, about $1.13 an hour. ml.g6e.xlarge (L40S) also works, but only with the platform `notebook-al2023-v1`; `notebook-al2023-v2` does not support ml.g6e.
    - **Volume size:** 50 GB, under Additional configuration. The default is too small for the model.

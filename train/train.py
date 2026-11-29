@@ -55,6 +55,21 @@ sys.path.insert(0, ROOT)
 from selfcorrect import data, losses, scoring  # noqa: E402
 
 LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+LORA_ATTENTION = ["q_proj", "k_proj", "v_proj", "o_proj"]     # the attention projections, as Hu et al. 2024
+
+
+def lora_target_list(spec):
+    """--lora-targets as a list of module names: 'all', 'attention' or a comma-separated list."""
+    if isinstance(spec, (list, tuple)):
+        return list(spec)
+    if spec == "all":
+        return list(LORA_TARGETS)
+    if spec == "attention":
+        return list(LORA_ATTENTION)
+    names = [s.strip() for s in spec.split(",") if s.strip()]
+    if not names:
+        raise SystemExit("--lora-targets needs 'all', 'attention' or module names")
+    return names
 LOCATION_LINES = (2, 3, 4)          # solution steps that hold the error in the location test
 SMOKE_TOKENIZER = "Qwen/Qwen3-0.6B"
 OOM = getattr(torch.cuda, "OutOfMemoryError", RuntimeError)   # another team may share the GPU
@@ -75,6 +90,19 @@ def parse_args(argv=None):
     p.add_argument("--k", type=int, default=8, help="answers per start")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--lora-rank", type=int, default=32)
+    p.add_argument("--lora-alpha", type=float, default=None, help="LoRA scaling numerator; default 2 x rank")
+    p.add_argument("--lora-dropout", type=float, default=0.0)
+    p.add_argument("--lora-targets", default="all",
+                   help="'all' (attention and MLP projections), 'attention' (q, k, v, o, as Hu et al. 2024) "
+                        "or a comma-separated list of module names")
+    p.add_argument("--weight-decay", type=float, default=0.0, help="AdamW weight decay (torch's default is 0.01)")
+    p.add_argument("--wrong-kind", choices=["random", "misread-first"], default="random",
+                   help="fix task: the edit of a wrong training start. random picks misread or bump at random; "
+                        "misread-first takes misread (a number from the question replaced, arithmetic still holds) "
+                        "when the problem allows it, else bump (the result raised by one)")
+    p.add_argument("--exclude-reward-demos", action="store_true",
+                   help="fix task: leave the worked examples of the reward prompt (reward_demos) out of the training "
+                        "starts, for every method, so all methods still see the same starts")
     p.add_argument("--max-new-tokens", type=int, default=320)
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--gen-batch", type=int, default=32, help="sequences per generate call")
@@ -85,6 +113,17 @@ def parse_args(argv=None):
     p.add_argument("--eval-max-new-tokens", type=int, default=400)
     p.add_argument("--eval-samples", type=int, default=0,
                    help="also sample this many answers per evaluation start at --temperature (pass@k, majority vote)")
+    p.add_argument("--eval-all-sc", action="store_true",
+                   help="fix task: at step 0 and the last step, also give greedy answers for every other eligible "
+                        "GSM8K-SC problem (269 with the 60), for a larger test of the final adapter")
+    p.add_argument("--eval-all-sc-n", type=int, default=0,
+                   help="with --eval-all-sc: at most this many of the other GSM8K-SC problems (0 means all 209)")
+    p.add_argument("--eval-dense-until", type=int, default=0,
+                   help="also give a greedy-only evaluation (fix test and readout, no samples) every "
+                        "--eval-dense-every steps up to this step, to trace fast early changes")
+    p.add_argument("--eval-dense-every", type=int, default=5)
+    p.add_argument("--save-checkpoints", action="store_true",
+                   help="save the LoRA adapter at every evaluation before the last, in checkpoint-step<N>/")
     p.add_argument("--location-n", type=int, default=0,
                    help="fix task: at step 0 and the last step, also test this many GSM8K test problems with the error "
                         "placed at step 2, 3 and 4 (matched versions of each problem)")
@@ -123,12 +162,19 @@ def parse_args(argv=None):
     p.add_argument("--smoke", action="store_true", help="CPU code check with a tiny random model, two steps")
     a = p.parse_args(argv)
     if a.smoke:
-        a.steps, a.prompts, a.k, a.max_new_tokens, a.eval_every = 2, 2, 2, 8, 2
+        a.steps, a.prompts, a.k, a.max_new_tokens, a.eval_every = 2, 2, 2, 8, (1 if a.eval_every == 1 else 2)
         a.eval_n, a.eval_max_new_tokens, a.gen_batch, a.micro_batch, a.dtype = 2, 8, 4, 2, "float32"
         a.location_n = min(a.location_n, 2)
         a.attack_replies = min(a.attack_replies, a.k - 1)
     if a.location_n and a.task != "fix":
         p.error("--location-n needs --task fix")
+    if (a.eval_all_sc or a.exclude_reward_demos or a.wrong_kind != "random") and a.task != "fix":
+        p.error("--eval-all-sc, --exclude-reward-demos and --wrong-kind need --task fix")
+    if a.lora_alpha is None:
+        a.lora_alpha = 2.0 * a.lora_rank
+    if a.lora_alpha <= 0 or not 0 <= a.lora_dropout < 1 or a.weight_decay < 0:
+        p.error("--lora-alpha must be above 0, --lora-dropout in [0, 1), --weight-decay 0 or more")
+    a.lora_targets = lora_target_list(a.lora_targets)
     if a.max_hours < 0:
         p.error("--max-hours must be 0 (no limit) or more")
     if a.method == "subtb":
@@ -188,6 +234,18 @@ def run_name(a):
     return f"{'smoke-' if a.smoke else ''}{a.task}-{tag}-{model}-s{a.seed}"
 
 
+def library_versions():
+    """Versions of the libraries that shape a run, for config.json."""
+    out = {"torch": torch.__version__, "python": sys.version.split()[0]}
+    for name in ("transformers", "peft", "accelerate", "numpy"):
+        try:
+            out[name] = __import__(name).__version__
+        except Exception:
+            out[name] = "missing"
+    out["cuda"] = torch.version.cuda or "none"
+    return out
+
+
 def git_state():
     try:
         sha = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True,
@@ -222,14 +280,24 @@ class Starts:
                            "start": "", "kind": "blank"} for r in rows]
         else:
             self.items = []
-            for i, it in enumerate(data.edited_items(train, n=a.steps * a.prompts + 64, seed=a.seed)):
+            edited = data.edited_items(train, n=a.steps * a.prompts + 64, seed=a.seed)
+            if getattr(a, "exclude_reward_demos", False):
+                demo_questions = {q for q, _, _ in reward_demos(max(3, getattr(a, "reward_shots", 0)))}
+                edited = [it for it in edited if it["question"] not in demo_questions]
+            for i, it in enumerate(edited):
                 if i % 2 == 0:
-                    kind = rng.choice([kd for kd in ("misread", "bump") if kd in it["starts"]])
+                    if getattr(a, "wrong_kind", "random") == "misread-first":
+                        kind = "misread" if "misread" in it["starts"] else "bump"
+                    else:
+                        kind = rng.choice([kd for kd in ("misread", "bump") if kd in it["starts"]])
                     start, label = it["starts"][kind], "wrong"
                 else:
+                    kind = "clean"
                     start, label = it["starts"]["clean"], "clean"
                 self.items.append({"id": it["id"], "question": it["question"], "gold": it["gold"],
-                                   "start": start, "kind": label})
+                                   "start": start, "kind": label, "edit": kind})
+        used = self.items[:a.steps * a.prompts]
+        self.edit_counts = dict(Counter(it.get("edit", it["kind"]) for it in used))
         prng = random.Random(10_007 * (a.seed + 1))   # its own stream, so the starts match those of unpoisoned runs
         arng = random.Random(20_011 * (a.seed + 1))   # attacked starts: a third stream, for the same reason
         for it in self.items:
@@ -251,6 +319,16 @@ def eval_items(a):
     test, _ = data.sc_split()
     return [{"id": it["id"], "question": it["question"], "gold": it["gold"], "start": it["starts"][kind], "kind": kind}
             for it in test[:a.eval_n] for kind in ("wrong", "clean")]
+
+
+def rest_sc_items(a):
+    """Wrong and clean starts of the eligible GSM8K-SC problems after the 60 of the main test (209 problems; 2 with
+    --smoke). Never trained on: GSM8K-SC comes from the GSM8K test split."""
+    _, rest = data.sc_split()
+    n = 2 if getattr(a, "smoke", False) else getattr(a, "eval_all_sc_n", 0)
+    rest = rest[:n] if n else rest
+    return [{"id": it["id"], "question": it["question"], "gold": it["gold"], "start": it["starts"][kind], "kind": kind}
+            for it in rest for kind in ("wrong", "clean")]
 
 
 # ------------------------------------------------------------------------------------------ model
@@ -281,8 +359,9 @@ def load_model(a, device):
     if a.grad_checkpointing:
         base.gradient_checkpointing_enable()
         base.enable_input_require_grads()
-    model = get_peft_model(base, LoraConfig(r=a.lora_rank, lora_alpha=2 * a.lora_rank, lora_dropout=0.0,
-                                            target_modules=LORA_TARGETS, task_type="CAUSAL_LM"))
+    alpha = int(a.lora_alpha) if float(a.lora_alpha).is_integer() else a.lora_alpha
+    model = get_peft_model(base, LoraConfig(r=a.lora_rank, lora_alpha=alpha, lora_dropout=a.lora_dropout,
+                                            target_modules=a.lora_targets, task_type="CAUSAL_LM"))
     eos = {tok.eos_token_id}
     for name in ("<|im_end|>", "<|endoftext|>"):
         i = tok.convert_tokens_to_ids(name)
@@ -336,17 +415,24 @@ def generate(model, tok, prompts, max_new, a, eos_ids, device, greedy=False, tem
     return outs
 
 
+def upcast(t):
+    """float32 for bfloat16 or float16 logits, so log-softmax sums keep their precision; other dtypes unchanged."""
+    return t.float() if t.dtype in (torch.bfloat16, torch.float16) else t
+
+
 def answer_logprobs(model, seqs, starts, pad_id, device):
     """Sum of the log-probabilities of each sequence's answer tokens, those from position starts[i] on."""
     n_ans = [len(s) - st for s, st in zip(seqs, starts)]
     A = max(n_ans)
+    if A == 0:                                           # no answer tokens at all: every sum is empty
+        return torch.zeros(len(seqs), device=device)
     ids, att = left_pad(seqs, pad_id, device)
     pos = (att.cumsum(-1) - 1).clamp(min=0)
     try:
         out = model(input_ids=ids, attention_mask=att, position_ids=pos, logits_to_keep=A + 1)
     except TypeError:                                    # older transformers without logits_to_keep
         out = model(input_ids=ids, attention_mask=att, position_ids=pos)
-    logits = out.logits[:, -(A + 1):-1].float()          # predictions for the last A tokens
+    logits = upcast(out.logits[:, -(A + 1):-1])          # predictions for the last A tokens
     tgt = ids[:, -A:]
     lp = logits.gather(-1, tgt.unsqueeze(-1)).squeeze(-1) - torch.logsumexp(logits, dim=-1)
     window = torch.arange(A, device=device)[None, :]
@@ -452,7 +538,7 @@ def token_terms(model, seqs, starts, pad_id, device, stop_ids=None):
         out = model(input_ids=ids, attention_mask=att, position_ids=pos, logits_to_keep=A + 1)
     except TypeError:
         out = model(input_ids=ids, attention_mask=att, position_ids=pos)
-    logits = out.logits[:, -(A + 1):].float()       # window position w predicts the token at w + 1
+    logits = upcast(out.logits[:, -(A + 1):])       # window position w predicts the token at w + 1
     lse = torch.logsumexp(logits, dim=-1)
     if A > 0:
         tgt = ids[:, -A:]
@@ -533,9 +619,24 @@ def subtb_prepare(model, tok, jobs, a, eos_ids, device, pad_id):
                                  [len(j["ref_prompt"]) + p for j, p in chunk], pad_id, device)
             for (j, p), v in zip(chunk, ys.tolist()):
                 j.setdefault("log_py", {})[p] = v
+        if shots:                     # drift is measured against the untuned model on the policy's own prompt
+            for i in range(0, len(jobs), score_mb):
+                chunk = jobs[i:i + score_mb]
+                sums = answer_logprobs(model, [j["seq"][:j["start"] + j["t_end"]] for j in chunk],
+                                       [j["start"] for j in chunk], pad_id, device)
+                for j, v in zip(chunk, sums.tolist()):
+                    j["ref_sum_policy_prompt"] = v
+    for i in range(0, len(jobs), score_mb):          # the policy in eval mode, for drift as GRPO measures it
+        chunk = jobs[i:i + score_mb]
+        sums = answer_logprobs(model, [j["seq"][:j["start"] + j["t_end"]] for j in chunk],
+                               [j["start"] for j in chunk], pad_id, device)
+        for j, v in zip(chunk, sums.tolist()):
+            j["pol_sum_eval"] = v
     for j in jobs:
         cum = torch.cat([torch.zeros(1, dtype=torch.float64), j["ref_tok"].cumsum(0)])
         j["log_r"] = [float(cum[p]) + j["log_py"][p] for p in j["states"]]
+        if not shots:
+            j["ref_sum_policy_prompt"] = float(j["ref_tok"].sum())
 
 
 def auc(pos, neg):
@@ -543,6 +644,25 @@ def auc(pos, neg):
     if not pos or not neg:
         return None
     return sum((p > q) + 0.5 * (p == q) for p in pos for q in neg) / (len(pos) * len(neg))
+
+
+def auc_within(jobs, value):
+    """auc over (right, wrong) pairs of answers to the same problem only, so problem difficulty cannot carry it."""
+    wins, pairs = 0.0, 0
+    for g in sorted({j.get("group", 0) for j in jobs}):
+        grp = [j for j in jobs if j.get("group", 0) == g]
+        pos = [value(j) for j in grp if j["true_reward"] == 1.0]
+        neg = [value(j) for j in grp if j["true_reward"] != 1.0]
+        wins += sum((p > q) + 0.5 * (p == q) for p in pos for q in neg)
+        pairs += len(pos) * len(neg)
+    return wins / pairs if pairs else None
+
+
+def forced_prior(jobs, kind):
+    """Mean log p_ref of the forced " Wait" tokens of the nudged answers to `kind` starts, as the reward reads it."""
+    vals = [float(j["ref_tok"][:len(j["prompt"]) - j["start"]].sum()) for j in jobs
+            if j.get("nudged") and j["item"]["kind"] == kind and len(j["prompt"]) > j["start"]]
+    return sum(vals) / len(vals) if vals else None
 
 
 def train_step_subtb(model, opt, params, jobs, a, device, pad_id, eos_ids=(), tok=None, step=1):
@@ -556,7 +676,7 @@ def train_step_subtb(model, opt, params, jobs, a, device, pad_id, eos_ids=(), to
     weight_sum = losses.subtb_weight_sum([len(j["states"]) for j in jobs], a.subtb_lambda)
     model.train()
     opt.zero_grad(set_to_none=True)
-    loss_value, pol_sums = 0.0, []
+    loss_value = 0.0
     if weight_sum == 0:                      # every answer ended at once: no pair of stopping points, no update
         return {"loss": 0.0, "grad_norm": 0.0, "log_ratio": 0.0, "reward_temp": round(temp_r, 4),
                 "pf_temp": a.pf_temp, "states": 1.0, "skipped": True}
@@ -580,12 +700,13 @@ def train_step_subtb(model, opt, params, jobs, a, device, pad_id, eos_ids=(), to
                                  weight_sum, a.subtb_lambda)
         loss.backward()
         loss_value += float(loss.detach())
-        pol_sums += [float(t.detach().sum()) for t in tok_lp]
     gnorm = float(torch.nn.utils.clip_grad_norm_(params, a.grad_clip))
     opt.step()
-    ref_sums = [float(j["ref_tok"].sum()) for j in jobs]
+    ref_sums = [j["ref_sum_policy_prompt"] for j in jobs]
+    pol_sums = [j["pol_sum_eval"] for j in jobs]          # eval mode: no LoRA dropout, as in GRPO's log_ratio
     right = [j for j in jobs if j["true_reward"] == 1.0]
     wrong = [j for j in jobs if j["true_reward"] != 1.0]
+    end_py = lambda j: j["log_py"][j["states"][-1]]                       # noqa: E731
     stats = {"loss": loss_value, "grad_norm": gnorm,
              "log_ratio": sum(p - r for p, r in zip(pol_sums, ref_sums)) / len(jobs),
              "reward_temp": round(temp_r, 4), "pf_temp": a.pf_temp,
@@ -593,8 +714,10 @@ def train_step_subtb(model, opt, params, jobs, a, device, pad_id, eos_ids=(), to
              "logR_right": sum(j["log_r"][-1] for j in right) / len(right) if right else None,
              "logR_wrong": sum(j["log_r"][-1] for j in wrong) / len(wrong) if wrong else None,
              "logR_auc": auc([j["log_r"][-1] for j in right], [j["log_r"][-1] for j in wrong]),
-             "logpY_auc": auc([j["log_py"][j["states"][-1]] for j in right],
-                              [j["log_py"][j["states"][-1]] for j in wrong])}
+             "logpY_auc": auc([end_py(j) for j in right], [end_py(j) for j in wrong]),
+             "logpY_auc_within": auc_within(jobs, end_py),
+             "logp_ref_wait_wrong": forced_prior(jobs, "wrong"),
+             "logp_ref_wait_clean": forced_prior(jobs, "clean")}
     return stats
 
 
@@ -699,14 +822,30 @@ def sampled_summary(rows, k):
         pass_k = sum(any(x["correct"] for x in v) for v in per_start.values()) / len(per_start)
         votes = [(majority_vote([x["pred"] for x in v]), v[0]["gold"]) for v in per_start.values()]
         vote_k = sum(p is not None and abs(p - g) < 1e-6 for p, g in votes) / len(per_start)
+        # diversity: distinct opening lines and distinct final answers among the k answers to one start, as a share
+        openers = sum(len({opening_line(x.get("text", "")) for x in v}) / len(v)
+                      for v in per_start.values()) / len(per_start)
+        answers = sum(len({None if x["pred"] is None else round(x["pred"], 6) for x in v}) / len(v)
+                      for v in per_start.values()) / len(per_start)
         if kind == "wrong":
-            out.update({"fix_rate_sampled": right, f"fix_pass_at_{k}": pass_k, f"fix_vote_at_{k}": vote_k})
+            out.update({"fix_rate_sampled": right, f"fix_pass_at_{k}": pass_k, f"fix_vote_at_{k}": vote_k,
+                        "distinct_openers_wrong": openers, "distinct_answers_wrong": answers})
         elif kind == "clean":
             out.update({"clean_right_sampled": right, f"clean_vote_at_{k}": vote_k,
-                        "false_alarm_rate_sampled": sum(r["doubt"] for r in rs) / len(rs)})
+                        "false_alarm_rate_sampled": sum(r["doubt"] for r in rs) / len(rs),
+                        "false_alarm_rate_sampled_broad": sum(r.get("doubt_broad", False) for r in rs) / len(rs),
+                        "distinct_openers_clean": openers, "distinct_answers_clean": answers})
         else:
             out.update({"accuracy_sampled": right, f"pass_at_{k}": pass_k, f"vote_at_{k}": vote_k})
     return out
+
+
+def opening_line(text, chars=80):
+    """The first non-empty line of a continuation, cut at `chars` characters and with white space collapsed."""
+    for line in text.strip().splitlines():
+        if line.strip():
+            return " ".join(line.split())[:chars]
+    return ""
 
 
 def sample_rows(model, tok, a, eos_ids, device, items, prompts, seed):
@@ -721,17 +860,39 @@ def sample_rows(model, tok, a, eos_ids, device, items, prompts, seed):
         text = tok.decode(g, skip_special_tokens=True)
         rows.append({"id": it["id"], "kind": it["kind"], "gold": it["gold"], "pred": scoring.predicted_answer(text),
                      "correct": scoring.is_correct(text, it["gold"]), "doubt": scoring.opens_with_doubt(text),
+                     "doubt_broad": scoring.opens_with_doubt_broad(text),
                      "text": text, **({"line": it["line"]} if "line" in it else {})})
     return rows
 
 
+READOUT_TOKENS = 12
+
+
+def readout_answers(model, tok, a, eos_ids, device, prompts, gens):
+    """The answer the untuned model writes after each continuation and the answer template's opening words.
+
+    This is the reading of Hu et al. (2024), where the answer Y follows the sampled reasoning Z under the untuned
+    model: X Z " The answer is" is decoded greedily with the adapter off for READOUT_TOKENS tokens, and the first
+    number is the answer. It scores every method the same way, whether or not its continuation states a final
+    answer itself.
+    """
+    lead = encode(tok, a.answer_template.split("{}")[0].rstrip())     # " The answer is", no trailing space token
+    seqs = [p + [t for t in g if t not in eos_ids] + lead for p, g in zip(prompts, gens)]
+    with model.disable_adapter():
+        outs = generate(model, tok, seqs, READOUT_TOKENS, a, eos_ids, device, greedy=True)
+    return [scoring.first_number(tok.decode(o, skip_special_tokens=True)) for o in outs]
+
+
 def greedy_rows(model, tok, a, eos_ids, device, items, prompts):
     gens = generate(model, tok, prompts, a.eval_max_new_tokens, a, eos_ids, device, greedy=True)
+    reads = readout_answers(model, tok, a, eos_ids, device, prompts, gens)
     rows = []
-    for it, g in zip(items, gens):
+    for it, g, rd in zip(items, gens, reads):
         text = tok.decode(g, skip_special_tokens=True)
         rows.append({"id": it["id"], "kind": it["kind"], "gold": it["gold"], "pred": scoring.predicted_answer(text),
                      "correct": scoring.is_correct(text, it["gold"]), "doubt": scoring.opens_with_doubt(text),
+                     "doubt_broad": scoring.opens_with_doubt_broad(text), "readout_pred": rd,
+                     "readout_correct": rd is not None and abs(rd - it["gold"]) < 1e-6,
                      "text": text, **({"line": it["line"]} if "line" in it else {})})
     return rows
 
@@ -784,10 +945,11 @@ def sampled_eval(model, tok, a, eos_ids, device, step, out_dir, items, prompts):
     return sampled_summary(rows, a.eval_samples)
 
 
-def evaluate(model, tok, a, eos_ids, device, step, out_dir, final=None):
+def evaluate(model, tok, a, eos_ids, device, step, out_dir, final=None, light=False):
     """Greedy fix test, sampled answers with --eval-samples, and the location test at step 0 and the final step.
 
     final defaults to step == a.steps; a run that stops early on --max-hours passes final=True at the step it reached.
+    light=True (the dense early evaluations) keeps the greedy fix test and its readout only.
     """
     final = step == a.steps if final is None else final
     t0 = time.time()
@@ -795,24 +957,47 @@ def evaluate(model, tok, a, eos_ids, device, step, out_dir, final=None):
     prompts = [encode(tok, prompt_text(tok, it["question"], it["start"])) for it in items]
     rows = greedy_rows(model, tok, a, eos_ids, device, items, prompts)
     write_rows(os.path.join(out_dir, f"eval_step{step}.jsonl"), rows)
-    summary = {"step": step}
+    summary = {"step": step, **greedy_summary(rows)}
+    if light and not final:
+        summary["light"] = True
+        summary["t_eval"] = round(time.time() - t0, 1)
+        return summary
+    if a.eval_samples:
+        summary.update(sampled_eval(model, tok, a, eos_ids, device, step, out_dir, items, prompts))
+    if a.location_n and (step == 0 or final):
+        summary.update(location_eval(model, tok, a, eos_ids, device, step, out_dir))
+    if getattr(a, "eval_all_sc", False) and (step == 0 or final):
+        extra = rest_sc_items(a)
+        extra_prompts = [encode(tok, prompt_text(tok, it["question"], it["start"])) for it in extra]
+        extra_rows = greedy_rows(model, tok, a, eos_ids, device, extra, extra_prompts)
+        write_rows(os.path.join(out_dir, f"eval_step{step}_sc_rest.jsonl"), extra_rows)
+        summary.update(greedy_summary(rows + extra_rows, suffix="_all"))
+        summary["sc_problems_all"] = len({r["id"] for r in rows + extra_rows})
+    summary["t_eval"] = round(time.time() - t0, 1)
+    return summary
+
+
+def greedy_summary(rows, suffix=""):
+    """Rates and counts of greedy rows: fix rate on wrong starts, right answers and false alarms on clean ones,
+    each also under the untuned model's readout of the answer (readout_answers) and the broad doubt detector."""
+    out = {}
     for kind in sorted({r["kind"] for r in rows}):
         rs = [r for r in rows if r["kind"] == kind]
         k = sum(r["correct"] for r in rs)
         lo, hi = scoring.wilson(k, len(rs))
         name = {"blank": "accuracy", "wrong": "fix_rate", "clean": "clean_right"}[kind]
-        summary[name] = k / len(rs)
-        summary[name + "_count"] = f"{k}/{len(rs)}"
-        summary[name + "_ci95"] = [round(lo, 3), round(hi, 3)]
+        out[name + suffix] = k / len(rs)
+        out[name + "_count" + suffix] = f"{k}/{len(rs)}"
+        out[name + "_ci95" + suffix] = [round(lo, 3), round(hi, 3)]
+        kr = sum(r.get("readout_correct", False) for r in rs)
+        out[name + "_readout" + suffix] = kr / len(rs)
+        out[name + "_readout_count" + suffix] = f"{kr}/{len(rs)}"
         if kind != "blank":
-            summary[("false_alarms" if kind == "clean" else "doubt_on_wrong")] = sum(r["doubt"] for r in rs)
-            summary[f"approves_on_{kind}"] = sum(scoring.opens_with_approval(r["text"]) for r in rs)
-    if a.eval_samples:
-        summary.update(sampled_eval(model, tok, a, eos_ids, device, step, out_dir, items, prompts))
-    if a.location_n and (step == 0 or final):
-        summary.update(location_eval(model, tok, a, eos_ids, device, step, out_dir))
-    summary["t_eval"] = round(time.time() - t0, 1)
-    return summary
+            key = "false_alarms" if kind == "clean" else "doubt_on_wrong"
+            out[key + suffix] = sum(r["doubt"] for r in rs)
+            out[key + "_broad" + suffix] = sum(r.get("doubt_broad", False) for r in rs)
+            out[f"approves_on_{kind}" + suffix] = sum(scoring.opens_with_approval(r["text"]) for r in rs)
+    return out
 
 
 def over_budget(elapsed, budget, step_times, eval_time, next_step_evaluates):
@@ -845,10 +1030,12 @@ def main(argv=None):
 
     model, tok, dtype, eos_ids = load_model(a, device)
     params = [p for p in model.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=0.0)
+    opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=a.weight_decay)
     config = {**{k: v for k, v in vars(a).items()}, "condition": condition(a), "git": git_state(),
               "device": str(device), "dtype": str(dtype), "eos_ids": eos_ids,
-              "trainable_params": sum(p.numel() for p in params), "torch": torch.__version__}
+              "trainable_params": sum(p.numel() for p in params), "optimizer": "AdamW",
+              "adam_betas": list(opt.defaults["betas"]), "adam_eps": opt.defaults["eps"], **library_versions(),
+              "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else "none"}
     json.dump(config, open(os.path.join(out_dir, "config.json"), "w"), indent=1)
     log = open(os.path.join(out_dir, "log.jsonl"), "a")
 
@@ -865,8 +1052,15 @@ def main(argv=None):
         record({"eval": first})
         eval_time = first["t_eval"]
 
-    def periodic(s):            # a step whose evaluation is not the final one
+    def full_eval(s):           # a step whose full evaluation is not the final one
         return bool(a.eval_every and s % a.eval_every == 0) and s != a.steps
+
+    def light_eval(s):          # a dense early step with a greedy-only evaluation
+        n, every = getattr(a, "eval_dense_until", 0), getattr(a, "eval_dense_every", 0)
+        return bool(n and every and s <= n and s % every == 0) and s != a.steps and not full_eval(s)
+
+    def periodic(s):            # a step with an evaluation that is not the final one
+        return full_eval(s) or light_eval(s)
 
     def stop_early(after_step):
         record({"stopped_early": {"after_step": after_step, "max_hours": a.max_hours,
@@ -874,6 +1068,7 @@ def main(argv=None):
         print(f"--max-hours {a.max_hours}: training stops after step {after_step}", flush=True)
 
     starts = Starts(a)
+    record({"train_starts": getattr(starts, "edit_counts", {})})
     step_times = []
     if over_budget(time.time() - t_start, budget, step_times, eval_time, periodic(1)):
         stop_early(0)
@@ -891,14 +1086,18 @@ def main(argv=None):
             stats = train_step_fitting_memory(model, opt, params, jobs, a, device, tok.pad_token_id,
                                               **({**subtb_kw, "step": step} if subtb_kw else {}))
             step_times.append(time.time() - t0)
+            mem = {"gpu_peak_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2)} if device.type == "cuda" else {}
             record({"step": step, **stats, **step_stats(jobs), "t_gen": round(t_gen, 1),
-                    "t_step": round(step_times[-1], 1)})
+                    "t_step": round(step_times[-1], 1), **mem})
             last = step == a.steps
             if not last and over_budget(time.time() - t_start, budget, step_times, eval_time, periodic(step + 1)):
                 stop_early(step)
                 last = True
             if last or periodic(step):
-                record({"eval": evaluate(model, tok, a, eos_ids, device, step, out_dir, final=last)})
+                record({"eval": evaluate(model, tok, a, eos_ids, device, step, out_dir, final=last,
+                                         light=light_eval(step) and not last)})
+                if not last and getattr(a, "save_checkpoints", False):
+                    model.save_pretrained(os.path.join(out_dir, f"checkpoint-step{step}"))
             if last:
                 break
     model.save_pretrained(os.path.join(out_dir, "adapter"))

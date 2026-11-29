@@ -14,6 +14,7 @@ GRPO against GFlowNet fine-tuning (trajectory balance) for self-correction. A la
 - Attacker-replies test, poisoned answers the model did not write: [`docs/attacker-replies-test.md`](docs/attacker-replies-test.md)
 - Preliminary Phase 1 in one free Kaggle session: [`docs/kaggle-prelim.md`](docs/kaggle-prelim.md)
 - Sub-trajectory balance pilot, the PI's next step: [`docs/subtb-pilot.md`](docs/subtb-pilot.md)
+- The full sub-trajectory balance run, every setting and its launch on SageMaker AI: [`docs/subtb-full-run.md`](docs/subtb-full-run.md)
 
 ## Quick start
 
@@ -75,7 +76,7 @@ data/cache/    ignored by git: downloaded GSM8K, GSM8K-SC, ProcBench and BIG-Ben
 - CPU smoke runs of all three queues complete. The trainer halves its batches when the GPU runs out of memory.
 - A preliminary Phase 1 fits one free Kaggle session (`scripts/kaggle_prelim.sh`, `notebooks/kaggle_prelim.ipynb`, `docs/kaggle-prelim.md`). It runs the same comparison with 8 starts per step and one seed, two runs side by side on Kaggle's two T4s. `--max-hours` makes each run evaluate and save before the 12-hour limit.
 - Kaggle preliminary, 25 Nov 2026 (`results/2026-11-25-kaggle-prelim.md`). GRPO with nudged answers (T4) fixed 47/60 planted errors but called 36/60 correct steps wrong. Trajectory balance at β = 4 (T5) stayed close to the untuned model, with 2/60 fixed and no false alarms. T3 and T2 have not run yet.
-- The PI's next step is built (`--method subtb`, `PAIR=subtb`, `docs/subtb-pilot.md`): sub-trajectory balance with the log reward log p_ref(Z | X) + log p_ref(Y | X Z) of Hu et al. (ICLR 2024), ported from the official code and checked against it in the tests. Not run on a GPU yet. The full run on one GPU is `QUEUE_SET=subtb bash scripts/a100_phase1.sh start`: 3 runs of 300 steps, estimated at $40 to $55 on an AWS L4 or L40S (`docs/a100-phase1-runbook.md`).
+- The PI's next step is built (`--method subtb`, `docs/subtb-full-run.md`): sub-trajectory balance with the log reward log p_ref(Z | X) + log p_ref(Y | X Z) of Hu et al. (ICLR 2024), checked against Eq. 3 and the official code in the tests. The full run (`QUEUE_SET=subtb`) trains SubTB with "Wait" answers, GRPO with "Wait" answers and SubTB on own answers for 300 steps, twice each, on a SageMaker AI notebook (`scripts/sagemaker/launch.sh`), with a time cap per run and a stop timer per start of the machine.
 - The recovery test beyond maths is built and passes its smoke run.
 - First GPU run, 14 to 15 Nov 2026 (`results/2026-11-15-sanity-check.md`): on a Kaggle T4, trajectory balance on the model's own answers made the same updates as GRPO with the drift penalty, step for step. Neither GRPO run raised GSM8K accuracy measurably in 60 steps. Each step took about 5 minutes in bfloat16.
 - Not built: T1 (supervised fine-tuning on nudged attempts that ended right) and a Tinker backend for Qwen3-8B.

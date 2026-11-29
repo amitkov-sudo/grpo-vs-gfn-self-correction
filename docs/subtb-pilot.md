@@ -62,35 +62,9 @@ Each step scores the right answer after every stopping point, so a step takes lo
 - Answer length over training. RapTB (Wang et al., ICML 2026) reports length drift when sub-trajectory balance fine-tunes language models.
 - Step time, and any run that stopped early.
 
-## After the Kaggle pilot: starting the full run yourself
+## The full run
 
-The pilot decides two settings for the full run, `REWARD_SHOTS` and `STEPS`. Everything else is ready in the repository.
-
-1. **Get the numbers.** Download `bundles/prelim-subtb-*.tar.gz` from the Kaggle version's Output tab, or read the summary at the end of the notebook's output.
-2. **Reward check.** Under "Reward check", read "p(Y) ranks right first, all" for the two SubTB runs.
-   - 65% or more: the reward tells right answers from wrong ones. Keep `REWARD_SHOTS=0`.
-   - Below 65%, or no number: the untuned model is a weak judge. Use `REWARD_SHOTS=3`, the paper's fix.
-3. **Time and cost.** Under "Progress", read the mean step time of the two SubTB runs on the T4, in seconds; call it S. With `STEPS` steps per run, the full queue takes about:
-   - on an L4: (S + 134) × STEPS / 3600 + 6 hours;
-   - on an L40S: (S / 2 + 67) × STEPS / 3600 + 3 hours.
-   Multiply by the hourly price: $0.80 for an EC2 L4, about $1.13 for a SageMaker AI L4, $1.86 for an EC2 L40S. If the cost passes about 80% of your credit, lower `STEPS`, for example to 200. Example: S = 360 seconds on an L4 with 300 steps gives about 47 hours, so about $38 on EC2 or $53 on SageMaker AI.
-4. **Check the quota.** Service Quotas must show the GPU quota approved before the machine starts.
-5. **Start the queue** on the machine, set up as in the runbook's "On AWS" section (EC2 or SageMaker AI), with the settings from steps 2 and 3:
-
-```bash
-STOP_WHEN_DONE=1 REWARD_SHOTS=3 STEPS=300 QUEUE_SET=subtb bash scripts/a100_phase1.sh start
-```
-
-   `STOP_WHEN_DONE=1` stops the machine when the last run finishes; leave it out to keep the machine running. Put the same settings in front of `status` and `bundle`, for example `REWARD_SHOTS=3 STEPS=300 QUEUE_SET=subtb bash scripts/a100_phase1.sh status`.
-6. **Watch and finish.** `status` prints the time left once the first steps finish. Download the newest bundle after each run. With `STOP_WHEN_DONE=1` the machine stops itself at the end; start it again to download the last bundle, then delete it.
-
-Whatever the pilot's fix rates, the full run is the real test: four times the steps, and the paper's reward-temperature horizon. The pilot only sets `REWARD_SHOTS` and `STEPS`.
-
-## The full run on AWS or the A100
-
-`QUEUE_SET=subtb bash scripts/a100_phase1.sh start` runs the longer version on one GPU: sub-trajectory balance with "Wait" answers, GRPO with "Wait" answers (T4) at the same length, then sub-trajectory balance on own answers. Each run takes 300 steps of 8 problems, with seed 0, evaluations every 50 steps and the paper's reward-temperature horizon of 150 steps. The runbook's section "The full sub-trajectory balance run" has the time and cost estimates. In short: about $40 to $55 on an L4 or an L40S, so $100 of AWS credit covers it, and $200 also covers a second seed. The runbook's "On AWS" section has the setup for EC2 and for SageMaker AI.
-
-Before starting it, check the pilot's reward check and step time. If the reward cannot tell right from wrong answers, the full run would waste the credit.
+The full run no longer waits on this pilot. On 29 Nov 2026 its settings moved closer to the paper and to a pre-launch review: 3 worked examples in the reward prompt, a reward temperature that ends at 1.0, the paper's LoRA rank, dropout and target modules, misread-first training errors, evaluations every 25 steps with checkpoints, an answer readout and a broad false-alarm detector. A short GPU rehearsal on the AWS machine replaces the pilot's checks of step time and memory. Every setting, each difference from the paper, and the launch on SageMaker AI are in `docs/subtb-full-run.md`. This pilot, if run, keeps the settings above.
 
 ## Limits
 

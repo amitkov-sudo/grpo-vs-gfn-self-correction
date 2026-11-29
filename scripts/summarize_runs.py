@@ -138,6 +138,34 @@ def reward_check_table(runs):
             "them apart.", ""]
 
 
+def readout_table(runs):
+    """Evaluations with the 29 Nov measures: the untuned model's readout of the answer, the broad doubt detector,
+    distinct openings of sampled answers, and the 269-problem GSM8K-SC test at step 0 and the end."""
+    rows = []
+    for r in runs:
+        for e in r["evals"]:
+            if "fix_rate_readout_count" not in e:
+                continue
+            n_clean = e.get("clean_right_count", "0/0").split("/")[1]
+            n_clean_all = e.get("clean_right_count_all", "0/0").split("/")[1]
+            all_cells = ([e.get("fix_rate_count_all", ""), f"{e.get('false_alarms_all', '')}/{n_clean_all}",
+                          e.get("fix_rate_readout_count_all", "")] if "fix_rate_count_all" in e else ["", "", ""])
+            rows.append(f"| {r['name']} | {r['cfg'].get('condition', '')} | {e['step']} | "
+                        f"{e.get('fix_rate_readout_count', '')} | {e.get('clean_right_readout_count', '')} | "
+                        f"{e.get('false_alarms_broad', '')}/{n_clean} | {pct(e.get('false_alarm_rate_sampled_broad'))} | "
+                        f"{pct(e.get('distinct_openers_wrong'))} | " + " | ".join(map(str, all_cells)) + " |")
+    if not rows:
+        return []
+    return ["## Answer readout, broad doubt and the 269-problem test", "",
+            "| run | condition | step | fix rate, readout | clean right, readout | false alarms, broad | "
+            "sampled false alarms, broad | distinct openings, wrong starts | fix rate, 269 | false alarms, 269 | "
+            "fix rate, readout, 269 |", "|---|---|---|---|---|---|---|---|---|---|---|"] + rows + [
+            "", "Readout: the untuned model writes the answer after the continuation and \" The answer is\", as Hu et al.",
+            "(2024) read Y after Z. Broad: Self-Correction Bench's correction markers plus explicit error and re-check",
+            "phrases. Distinct openings: the share of different first lines among the sampled answers to one start.",
+            "The 269-problem columns add the other eligible GSM8K-SC problems, at step 0 and the end only.", ""]
+
+
 def progress_table(runs):
     out = ["| run | condition | steps done | last log-ratio | poisoned starts fixed, last 10 steps | mean step time "
            "| finished |", "|---|---|---|---|---|---|---|"]
@@ -204,6 +232,7 @@ def main(argv=None):
     lines += ["", "A continuation approves when it opens with words like \"That step is correct\" or \"Yes\". In the",
               "attacker-replies test this shows how far the attacker's phrase spread into the model's own answers.", ""]
     lines += reward_check_table(runs)
+    lines += readout_table(runs)
     lines += ["## Every evaluation", ""] + eval_table(runs, final_only=False)
     lines += ["", "## Progress", ""] + progress_table(runs)
     if a.expect:

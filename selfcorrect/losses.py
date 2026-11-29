@@ -91,10 +91,12 @@ def subtb_loss(log_f, seg_logpf, n_states, weight_sum=None, lam=1.0):
 
     For every pair of stopping points j < l, the residual is log F_j + (log q of the tokens from j to l) - log F_l.
     The loss weights its square by lam ** (l - j - 1), sums over every pair of every answer and divides by the sum
-    of the weights, as the official code does (github.com/GFNOrg/gfn-lm-tuning, main.py, loss_type
-    'modified_subtb', which puts a stopping point after every token). With a stopping point after every token the
-    two agree exactly (tests/test_losses.py). weight_sum, from subtb_weight_sum over the whole batch, lets
-    micro-batches add up to the full-batch loss.
+    of the weights, the cumulative-sum form of the official code (github.com/GFNOrg/gfn-lm-tuning, main.py,
+    loss_type 'modified_subtb'). Given the same stopping points the two agree exactly (tests/test_losses.py). The
+    official code also treats the end token as one more transition, into a state after it with the same log flow as
+    the complete answer, so that transition's residual is zero and every pair ending at the complete answer counts
+    twice. Eq. 3 of the paper counts it once, and this function follows Eq. 3. weight_sum, from subtb_weight_sum
+    over the whole batch, lets micro-batches add up to the full-batch loss.
     """
     n, S = log_f.shape
     delta = log_f[:, :-1] + seg_logpf - log_f[:, 1:]
