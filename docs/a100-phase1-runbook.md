@@ -99,17 +99,9 @@ The unpoisoned references are `phase1-T2` and `phase1-T3`; T3 makes the same upd
 | 2 | `subtb-T4-s0` | GRPO with "Wait" answers at the same length, the comparison |
 | 3 | `subtb-SubTB-own-shots3-s0` | sub-trajectory balance on the model's own answers |
 
-Each run takes 300 steps of 8 problems, with seed 0 unless `SEEDS` says otherwise. The settings changed on 29 Nov 2026 and are listed, with each difference from the paper, in `docs/subtb-full-run.md`: evaluations every 25 steps with 4 sampled answers, greedy-only ones every 5 steps up to step 50, 20 location problems, all 269 GSM8K-SC problems at the start and the end, 3 worked examples in the reward prompt, a reward temperature from 1.1 to 1.0 over 150 steps, and caps of 19 hours per SubTB run and 11 per GRPO run. `status` and `bundle` need the same settings in front.
+Each run takes 300 steps of 8 problems, with seed 0 unless `SEEDS` says otherwise. The settings changed on 29 Nov 2026 and are listed, with each difference from the paper, in `docs/subtb-full-run.md`: evaluations every 25 steps with 4 sampled answers, greedy-only ones every 5 steps up to step 50, 20 location problems, all 269 GSM8K-SC problems at the start and the end, 3 worked examples in the reward prompt, a reward temperature from 1.1 to 1.0 over 150 steps, and caps of 18.5 hours per SubTB run and 11 per GRPO run. `status` and `bundle` need the same settings in front.
 
-**Time and cost.** Nobody has timed these runs on an L4 or an L40S yet. These estimates start from the Kaggle T4, which took 4.3 minutes per GRPO step (measured) and should take about 6 minutes per sub-trajectory balance step (estimated). They assume an L4 runs about twice as fast as a T4 and an L40S about four times as fast. Evaluations add about 6 hours on an L4.
-
-| Machine | Price | Time for the queue | Cost |
-|---|---|---|---|
-| EC2 g6.xlarge, L4 | $0.80/h | about 47 h | about $38 |
-| SageMaker AI ml.g6.xlarge, L4 | about $1.13/h | about 47 h | about $53 |
-| EC2 g6e.xlarge, L40S | $1.86/h | about 24 h | about $44 |
-
-Allow 50% either way for the estimate. $100 of credit covers the queue with room to spare, and $200 also covers a second seed. `status` prints the real time left once the first steps finish, and the budget alerts catch a machine left running.
+**Time and cost.** A two-step rehearsal on a SageMaker AI ml.g6.xlarge (NVIDIA L4) on 29 Nov 2026 measured 87 to 107 s per step for SubTB with "Wait" answers, 58 to 85 s for SubTB on own answers and 29 to 33 s for GRPO, with at most 14.1 GB of GPU memory. At those rates, 300 steps and their evaluations take about 9.5 h for SubTB with "Wait" answers, 7 h for SubTB on own answers and 4 h for GRPO: about 20 h for one run of each condition and 41 h for two, about $46 at $1.127 an hour. Answers that grow longer during training would slow the steps. The run caps (18.5 h and 11 h) and the 100-hour stop timer bound one start at about $113. `status` prints the real time left once the first steps finish.
 
 ## When something goes wrong
 

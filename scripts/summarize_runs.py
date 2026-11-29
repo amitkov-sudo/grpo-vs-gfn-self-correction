@@ -193,7 +193,7 @@ def match(runs, name):
 def time_left(runs, expect, steps, eval_every):
     """Seconds left for the expected runs, from the mean step and evaluation times so far, or None."""
     t_step = mean([s["t_step"] for r in runs for s in r["steps"]])
-    t_eval = mean([e["t_eval"] for r in runs for e in r["evals"] if "t_eval" in e])
+    t_eval = mean([e["t_eval"] for r in runs for e in r["evals"] if "t_eval" in e and not e.get("light")])
     if t_step is None:
         return None
     n_evals = 1 + steps // eval_every + (1 if steps % eval_every else 0) if eval_every else 2
@@ -203,7 +203,7 @@ def time_left(runs, expect, steps, eval_every):
         if r is not None and r["done"]:
             continue
         done_steps = len(r["steps"]) if r else 0
-        done_evals = len(r["evals"]) if r else 0
+        done_evals = len([e for e in r["evals"] if not e.get("light")]) if r else 0   # light ones are extra
         total += (steps - done_steps) * t_step + max(n_evals - done_evals, 0) * (t_eval or 0.0)
     return total
 

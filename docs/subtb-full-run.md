@@ -72,7 +72,7 @@ SEEDS="0 1"
 5. `bash scripts/sagemaker/launch.sh status` shows the instance state, the job status, the last log lines and each run's latest step and evaluation. After a stop, `start` runs the queue again, and the queue skips finished runs.
 6. `bash scripts/sagemaker/launch.sh fetch` downloads the results. Delete the notebook instance in the console once you have them: a stopped instance still bills its volume.
 
-Each start bills at most `MAX_HOURS_TOTAL` hours of the instance ($1.127 an hour in US East, Ohio, on 29 Nov 2026). The run caps (19 hours per SubTB run, 11 per GRPO run) keep two runs per condition, 98 hours, under a 100-hour timer. On AWS's free plan, the account closes when its credit runs out, so keep `MAX_HOURS_TOTAL` times the price well under the credit left.
+A rehearsal on 29 Nov 2026 measured about 100 s per step for SubTB with "Wait" answers, 70 s for SubTB on own answers and 30 s for GRPO on this instance; two runs per condition then take about 41 hours. Each start bills at most `MAX_HOURS_TOTAL` hours of the instance ($1.127 an hour in US East, Ohio, on 29 Nov 2026). The run caps (18.5 hours per SubTB run, 11 per GRPO run) keep two runs per condition, 96 hours, under a 100-hour timer. On AWS's free plan, the account closes when its credit runs out, so keep `MAX_HOURS_TOTAL` times the price well under the credit left.
 
 ## Limits
 

@@ -14,10 +14,11 @@ set -o pipefail
 WORK=${JOB_WORK:-/home/ec2-user/SageMaker}          # JOB_WORK, JOB_META, CONDA_ACTIVATE: only for a local dry run
 # shellcheck disable=SC1091
 source "$WORK/control/queue.env"
+META="${JOB_META:-/opt/ml/metadata/resource-metadata.json}"
+REGION="${REGION:-$(python3 -c "import json, sys; print(json.load(open(sys.argv[1]))['ResourceArn'].split(':')[3])" "$META")}"
 AWS=$(command -v aws || echo /usr/local/bin/aws)     # resolved before conda can put another aws first on PATH
 REPO_DIR="$WORK/grpo-vs-gfn-self-correction"
-NAME=$(python3 -c "import json, sys; print(json.load(open(sys.argv[1]))['ResourceName'])" \
-    "${JOB_META:-/opt/ml/metadata/resource-metadata.json}")
+NAME=$(python3 -c "import json, sys; print(json.load(open(sys.argv[1]))['ResourceName'])" "$META")
 
 log() { echo "$(date -u '+%F %T') job: $*"; }
 

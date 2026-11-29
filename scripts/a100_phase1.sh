@@ -20,8 +20,8 @@
 #                     with "Wait" answers (T4) and SubTB on own answers, with the settings of Hu et al. (ICLR 2024)
 #                     adapted to 320-token answers. Defaults: 300 steps, 8 problems per step, evaluations every 25
 #                     steps with 4 sampled answers per start plus greedy-only ones every 5 steps up to step 50,
-#                     20 location problems, 3 worked examples in the reward prompt, run 0 only, a 19-hour cap per
-#                     SubTB run and 11 hours per GRPO run (two runs per condition fit a 100-hour machine timer).
+#                     20 location problems, 3 worked examples in the reward prompt, run 0 only, an 18.5-hour cap per
+#                     SubTB run and 11 hours per GRPO run (two runs per condition, 96 hours, fit a 100-hour machine timer).
 # Phase 1, poison and attack run seed 0 and then seed 1. A finished run (outputs/<run>/adapter exists) is skipped,
 # so `start` after a stop picks up where the queue left off; an unfinished run starts again from step 0. After
 # every run the script packs a new bundle.
@@ -30,7 +30,7 @@
 #   QUEUE_SET=phase1  SEEDS="0 1"  MODEL=Qwen/Qwen3-1.7B  STEPS=60  EVAL_EVERY=20  EVAL_SAMPLES=8  LOCATION_N=50
 #   GEN_BATCH=64  MICRO_BATCH=4  PROMPTS=16 (problems per step)  K=8 (answers per problem)  PYTHON=python3
 #   (subtb: SEEDS="0"  STEPS=300  EVAL_EVERY=25  EVAL_SAMPLES=4  LOCATION_N=20  PROMPTS=8  REWARD_SHOTS=3
-#           SUBTB_MAX_HOURS=19  GRPO_MAX_HOURS=11)
+#           SUBTB_MAX_HOURS=18.5  GRPO_MAX_HOURS=11)
 #   REWARD_SHOTS  subtb only: worked examples in the reward prompt, 3 as in the paper (docs/subtb-full-run.md)
 #   SUBTB_MAX_HOURS, GRPO_MAX_HOURS  subtb only: --max-hours of each run; a run that would pass it stops training,
 #                     evaluates and saves at the step it reached. 0 means no limit
@@ -78,7 +78,7 @@ case "$QUEUE_SET" in
         # Every setting is in docs/subtb-full-run.md, with each difference from the paper and the reason for it.
         REWARD_SHOTS=${REWARD_SHOTS:-3}
         if [ "$REWARD_SHOTS" != 0 ]; then SHOTS_TAG="-shots$REWARD_SHOTS"; fi
-        SUBTB_MAX_HOURS=${SUBTB_MAX_HOURS:-19}; GRPO_MAX_HOURS=${GRPO_MAX_HOURS:-11}
+        SUBTB_MAX_HOURS=${SUBTB_MAX_HOURS:-18.5}; GRPO_MAX_HOURS=${GRPO_MAX_HOURS:-11}
         SHARED="--lora-rank 64 --lora-alpha 64 --lora-dropout 0.1 --lora-targets attention --weight-decay 0.01 --warmup-steps 20 --wrong-kind misread-first --exclude-reward-demos --eval-all-sc --eval-dense-until 50 --eval-dense-every 5 --save-checkpoints"
         SUBTB="$SHARED --method subtb --reward-shots $REWARD_SHOTS --reward-temp-start 1.1 --reward-temp-end 1.0 --reward-temp-horizon 150 --pf-temp-low 0.5 --pf-temp-high 1.2 --subtb-max-states 12 --max-hours $SUBTB_MAX_HOURS"
         QUEUE=("SubTB-wait$SHOTS_TAG:$SUBTB --nudge 0.5"
