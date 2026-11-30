@@ -1,0 +1,475 @@
+"""Non-autoregressive sampling from SDAR with exact step log-probabilities, for GFlowNet and GRPO training.
+
+Forward policy P_F, for n samples of one prompt:
+- Blocks of B tokens sit at absolute positions 0, B, 2B, ... The prompt's last P mod B tokens share a block with
+  the first generated tokens. Forced tokens (a nudge such as " Wait") are fixed in place before decoding.
+- At the start of a block where stopping is allowed, the policy stops with probability q, the mass on the end ids
+  at the block's first free position under a softmax over the allowed tokens and the end ids. A stop fills the
+  rest of the sequence with end tokens.
+- Otherwise each step picks one free position uniformly at random and draws a token from a softmax over the
+  allowed tokens without the end ids, so a block that continues never holds an end token.
+Backward policy P_B: un-fill a block's filled positions in a uniformly random order. Over a block with k filled
+positions the position terms of P_F and P_B are both 1/k!, so they cancel, and a balance residual between two
+block starts needs only the stop-or-continue terms and the token terms.
+
+SDAR's own sampler (generate.py) picks positions by confidence, which makes the order a deterministic function of
+the logits and leaves no P_B to balance against. That is why this module has its own sampler.
+
+replay() recomputes every step's log-probability at temperature 1 in one forward pass per micro-batch. Each
+sample becomes one sequence: its clean blocks, then one copy of the block for every recorded state, with an
+attention mask under which a copy of block b sees the clean blocks before b and itself, as in generation. The
+clean blocks see the blocks up to their own, which reproduces the keys and values SDAR caches when it commits a
+block. tests/test_nar.py checks replay() against a call-by-call replay and against the sampler's own record.
+"""
+from dataclasses import dataclass
+
+import torch
+
+NEG = float("-inf")
+
+
+@dataclass
+class Batch:
+    """n samples of one prompt. Generated blocks are numbered j = 0, 1, ... from the block that holds position P."""
+    x: torch.Tensor           # [n, L] final tokens: end tokens after a stop, mask ids where nothing was decoded
+    fixed: torch.Tensor       # [n, L] bool, the prompt and the forced tokens
+    prompt_len: int
+    block: int
+    first_block: int          # absolute index of generated block 0
+    order: torch.Tensor       # [n, J, B] positions inside block j in the order they were filled, -1 after the last
+    n_filled: torch.Tensor    # [n, J] tokens the sampler filled in block j
+    stop_eval: torch.Tensor   # [n, J] bool, a stop decision was taken at the start of block j
+    stopped: torch.Tensor     # [n, J] bool, that decision was to stop
+    stop_pos: torch.Tensor    # [n, J] the position inside the block read for the stop decision, -1 if none
+    terminated: torch.Tensor  # [n] bool, the sample stopped itself (False: cut off at the length limit)
+    end_block: torch.Tensor   # [n] the generated block where the trajectory ends (its stop block, or the last decoded)
+    rec_tok_lp: torch.Tensor  # [n, J] sum of the token log-probabilities at temperature 1, as the sampler saw them
+    rec_stop_lp: torch.Tensor  # [n, J] log q (stop) or log (1 - q) (continue) at temperature 1, 0 without a decision
+    temperature: float
+
+    @property
+    def n_blocks(self):
+        return self.order.shape[1]
+
+    def last_block(self):
+        """Per sample, the generated block where the trajectory ends: the stop block, or the last block decoded."""
+        return self.end_block
+
+    def answer_ids(self, i):
+        """Sample i's generated tokens up to its end, without the end padding."""
+        b = self.first_block + int(self.last_block()[i])
+        end = b * self.block if self.terminated[i] else (b + 1) * self.block
+        return self.x[i, self.prompt_len:end].tolist()
+
+    def boundary_ids(self, i, j):
+        """Sample i's generated tokens before the start of generated block j."""
+        return self.x[i, self.prompt_len:(self.first_block + j) * self.block].tolist()
+
+
+def vocab_masks(vocab_size, eos_ids, mask_id, allowed_ids=None, device="cpu"):
+    """Column masks: tok (tokens a continuing block may hold) and stop (those plus the end ids)."""
+    if allowed_ids is None:
+        tok = torch.ones(vocab_size, dtype=torch.bool, device=device)
+    else:
+        tok = torch.zeros(vocab_size, dtype=torch.bool, device=device)
+        tok[torch.as_tensor(list(allowed_ids), device=device)] = True
+    eos = torch.zeros(vocab_size, dtype=torch.bool, device=device)
+    eos[torch.as_tensor(list(eos_ids), device=device)] = True
+    tok = tok & ~eos
+    tok[mask_id] = False
+    return tok, tok | eos, eos
+
+
+def _stop_terms(logits, stop_mask, eos_mask):
+    """log q and log (1 - q) from logits [m, V]: the end-id mass under a softmax restricted to stop_mask."""
+    all_ = torch.logsumexp(logits.masked_fill(~stop_mask, NEG), -1)
+    end = torch.logsumexp(logits.masked_fill(~eos_mask, NEG), -1)
+    cont = torch.logsumexp(logits.masked_fill(~(stop_mask & ~eos_mask), NEG), -1)
+    return end - all_, cont - all_
+
+
+def _tok_logp(logits, tok_mask, tokens):
+    """log softmax restricted to tok_mask, read at tokens; logits [m, V], tokens [m]."""
+    lp = torch.log_softmax(logits.masked_fill(~tok_mask, NEG), -1)
+    return lp.gather(-1, tokens[:, None]).squeeze(-1)
+
+
+def _block_mask(n_blocks, block, device):
+    m = torch.tril(torch.ones(n_blocks, n_blocks, dtype=torch.bool, device=device))
+    return m.repeat_interleave(block, 0).repeat_interleave(block, 1)
+
+
+@torch.no_grad()
+def sample(sd, prompt_ids, n, max_new, temperature=1.0, allowed_ids=None, forced=None, min_new=0, generator=None):
+    """Draw n trajectories for one prompt at the given temperature.
+
+    forced: optional list of n dicts {offset after the prompt: token id}. A forced token is an action of the
+    behaviour policy, as a nudge is: the sampler writes a block's pending forced positions first, leftmost first,
+    and never stops while any are pending. The trajectory records them like any other fill, so replay() scores them
+    under P_F, and a stop decision before them still counts (as a decision to continue).
+    min_new: no stop decision before this many tokens follow the prompt.
+    """
+    from transformers.cache_utils import DynamicCache
+    model, B, mask_id = sd.model, sd.block, sd.mask_id
+    dev = next(model.parameters()).device
+    P = len(prompt_ids)
+    L = -(-(P + max_new) // B) * B
+    first, n_slots = P // B, L // B - P // B
+    x = torch.full((n, L), mask_id, dtype=torch.long, device=dev)
+    x[:, :P] = torch.as_tensor(prompt_ids, device=dev)
+    fixed = torch.zeros(n, L, dtype=torch.bool, device=dev)
+    fixed[:, :P] = True
+    tok_mask, stop_mask, eos_mask = vocab_masks(model.config.vocab_size, sd.eos_ids, mask_id, allowed_ids, dev)
+    forced_tok = torch.full((n, L), -1, dtype=torch.long, device=dev)
+    for i, f in enumerate(forced or []):
+        for off, t in f.items():
+            if not bool(tok_mask[t]):
+                raise ValueError(f"forced token {t} is not an allowed token")
+            forced_tok[i, P + off] = t
+    eos0 = sd.eos_ids[0]
+    order = torch.full((n, n_slots, B), -1, dtype=torch.long)
+    n_filled = torch.zeros(n, n_slots, dtype=torch.long)
+    stop_eval = torch.zeros(n, n_slots, dtype=torch.bool)
+    stopped = torch.zeros(n, n_slots, dtype=torch.bool)
+    stop_pos = torch.full((n, n_slots), -1, dtype=torch.long)
+    rec_tok = torch.zeros(n, n_slots, dtype=torch.float64)
+    rec_stop = torch.zeros(n, n_slots, dtype=torch.float64)
+    done = torch.zeros(n, dtype=torch.bool)
+    cache = DynamicCache()
+    if first > 0:
+        model(x[:, :first * B], attention_mask=_block_mask(first, B, dev)[None], use_cache=True, store_kv=True,
+              position_ids=torch.arange(first * B, device=dev)[None].expand(n, -1), past_key_values=cache)
+    rows = torch.arange(n, device=dev)
+    used = n_slots
+    for j in range(n_slots):
+        b = first + j
+        sl = slice(b * B, (b + 1) * B)
+        cur = x[:, sl].clone()
+        free = (cur == mask_id) & ~fixed[:, sl]
+        dd = done.to(dev)
+        cur[dd[:, None] & free] = eos0
+        free[dd] = False
+        may_stop = ~done & free.any(1).cpu() & bool(b * B - P >= min_new)
+        pending_ahead = (forced_tok[:, b * B:] >= 0).any(1).cpu()
+        attn = torch.ones(1, B, (b + 1) * B, dtype=torch.bool, device=dev)
+        pos = torch.arange(b * B, (b + 1) * B, device=dev)[None].expand(n, -1)
+        first_call = True
+        while free.any() or (first_call and may_stop.any()):
+            logits = model(cur, attention_mask=attn, position_ids=pos, past_key_values=cache, use_cache=True,
+                           store_kv=False).logits.float()
+            if first_call:
+                first_call = False
+                if may_stop.any():
+                    fpos = free.int().argmax(1)
+                    lf = logits[rows, fpos]
+                    lq, _ = _stop_terms(lf / temperature, stop_mask, eos_mask)
+                    u = torch.rand(n, generator=generator).to(dev)
+                    stop_now = (may_stop & ~pending_ahead).to(dev) & (u < lq.exp())
+                    stop_now = stop_now.cpu()
+                    lq1, l1q1 = _stop_terms(lf, stop_mask, eos_mask)
+                    taken = torch.where(stop_now, lq1.double().cpu(), l1q1.double().cpu())
+                    rec_stop[:, j] = torch.where(may_stop, taken, torch.zeros(n, dtype=torch.float64))
+                    stop_eval[:, j], stopped[:, j] = may_stop, stop_now
+                    stop_pos[:, j] = torch.where(may_stop, fpos.cpu(), torch.full_like(fpos.cpu(), -1))
+                    sn = stop_now.to(dev)
+                    cur[sn[:, None] & free] = eos0
+                    free[sn] = False
+                    done |= stop_now
+            if not free.any():
+                break
+            act = free.any(1)
+            pend = (forced_tok[:, sl] >= 0) & free
+            has_pend = pend.any(1)
+            score = torch.rand(n, B, generator=generator).to(dev).masked_fill(~free, -1.0)
+            p = torch.where(has_pend, pend.int().argmax(1), score.argmax(1))
+            lt = logits[rows, p]
+            probs = torch.softmax((lt / temperature).masked_fill(~tok_mask, NEG), -1)
+            t = torch.multinomial(probs, 1, generator=None if dev.type != "cpu" else generator).squeeze(1)
+            t = torch.where(has_pend, forced_tok[rows, b * B + p], t)
+            lp1 = _tok_logp(lt, tok_mask, t)
+            a = act.cpu()
+            k = n_filled[:, j]
+            order[a, j, k[a]] = p.cpu()[a]
+            n_filled[a, j] += 1
+            rec_tok[a, j] += lp1.double().cpu()[a]
+            cur[rows[act], p[act]] = t[act]
+            free[rows[act], p[act]] = False
+        model(cur, attention_mask=attn, position_ids=pos, past_key_values=cache, use_cache=True, store_kv=True)
+        x[:, sl] = cur
+        if bool(done.all()):
+            used = j + 1
+            break
+    terminated = stopped[:, :used].any(1)
+    idx = torch.arange(used).expand(n, -1)
+    stop_at = torch.where(stopped[:, :used], idx, torch.full_like(idx, used)).min(1).values
+    end_block = torch.where(terminated, stop_at, torch.full_like(stop_at, used - 1))
+    return Batch(x=x[:, :(first + used) * B].cpu(), fixed=fixed[:, :(first + used) * B].cpu(), prompt_len=P,
+                 block=B, first_block=first, order=order[:, :used], n_filled=n_filled[:, :used],
+                 stop_eval=stop_eval[:, :used], stopped=stopped[:, :used], stop_pos=stop_pos[:, :used],
+                 terminated=terminated, end_block=end_block, rec_tok_lp=rec_tok[:, :used],
+                 rec_stop_lp=rec_stop[:, :used], temperature=temperature)
+
+
+def _block_start(batch, i, j, mask_id):
+    """The block-start state of sample i's generated block j: fixed tokens, masks elsewhere."""
+    B, b = batch.block, batch.first_block + j
+    sl = slice(b * B, (b + 1) * B)
+    return torch.where(batch.fixed[i, sl], batch.x[i, sl], torch.full((B,), mask_id, dtype=torch.long))
+
+
+def _layout(batch, i, mask_id):
+    """Sample i as one sequence for replay: tokens, positions, mask, and the rows to read.
+
+    Returns ids [S], pos [S], mask [S, S], tok_rows (row, token, j) and stop_rows (row, j).
+    """
+    B = batch.block
+    jl = int(batch.last_block()[i])
+    b_last = batch.first_block + jl
+    clean = batch.x[i, :b_last * B]
+    ids, pos, owner = [clean], [torch.arange(b_last * B)], [torch.arange(b_last * B) // B]
+    copies, tok_rows, stop_rows = [], [], []
+    off = b_last * B
+    for j in range(jl + 1):
+        b = batch.first_block + j
+        nf = int(batch.n_filled[i, j])
+        n_states = max(nf, 1 if batch.stop_eval[i, j] else 0)
+        state = _block_start(batch, i, j, mask_id)
+        final = batch.x[i, b * B:(b + 1) * B]
+        for t in range(n_states):
+            if t > 0:
+                q = int(batch.order[i, j, t - 1])
+                state = state.clone()
+                state[q] = final[q]
+            ids.append(state)
+            pos.append(torch.arange(b * B, (b + 1) * B))
+            owner.append(torch.full((B,), b))
+            copies.append((off, b))
+            if t == 0 and batch.stop_eval[i, j]:
+                stop_rows.append((off + int(batch.stop_pos[i, j]), j))
+            if t < nf:
+                q = int(batch.order[i, j, t])
+                tok_rows.append((off + q, int(final[q]), j))
+            off += B
+    ids, pos = torch.cat(ids), torch.cat(pos)
+    S = ids.numel()
+    mask = torch.zeros(S, S, dtype=torch.bool)
+    nc = b_last * B
+    if nc:
+        mask[:nc, :nc] = _block_mask(b_last, B, "cpu")
+    for start, b in copies:
+        mask[start:start + B, :b * B] = True
+        mask[start:start + B, start:start + B] = True
+    return ids, pos, mask, tok_rows, stop_rows
+
+
+def replay(sd, batch, allowed_ids=None, with_grad=True, micro_batch=8, adapter_off=False):
+    """Per-block log-probabilities of batch's trajectories at temperature 1 under sd.model.
+
+    Returns tok_lp [n, J] (sum of the token terms in each block), q_lp [n, J] (log q, the stop probability at the
+    start of block j) and c_lp [n, J] (log (1 - q)), the last two 0 where no decision was taken; all differentiable
+    when with_grad. taken(batch, q_lp, c_lp) gives the log-probability of the decision each sample took. With
+    adapter_off, the model's LoRA adapter is switched off (the reference policy).
+    """
+    import contextlib
+    model, mask_id = sd.model, sd.mask_id
+    dev = next(model.parameters()).device
+    tok_mask, stop_mask, eos_mask = vocab_masks(model.config.vocab_size, sd.eos_ids, mask_id, allowed_ids, dev)
+    n, J = batch.n_filled.shape
+    tok_out = [[None] * J for _ in range(n)]
+    q_out = [[None] * J for _ in range(n)]
+    c_out = [[None] * J for _ in range(n)]
+    ctx = model.disable_adapter() if adapter_off else contextlib.nullcontext()
+    with ctx, torch.set_grad_enabled(with_grad):
+        for s in range(0, n, micro_batch):
+            lays = [_layout(batch, i, mask_id) for i in range(s, min(n, s + micro_batch))]
+            S = max(l[0].numel() for l in lays)
+            m = len(lays)
+            ids = torch.full((m, S), mask_id, dtype=torch.long)
+            pos = torch.zeros(m, S, dtype=torch.long)
+            att = torch.eye(S, dtype=torch.bool).repeat(m, 1, 1)
+            for r, (i_, p_, mk, _, _) in enumerate(lays):
+                k = i_.numel()
+                ids[r, :k], pos[r, :k], att[r, :k, :k] = i_, p_, mk
+            logits = model(ids.to(dev), attention_mask=att[:, None].to(dev), position_ids=pos.to(dev),
+                           use_cache=False).logits.float()
+            for r, (_, _, _, trows, srows) in enumerate(lays):
+                i = s + r
+                if trows:
+                    rr = torch.tensor([t[0] for t in trows], device=dev)
+                    tk = torch.tensor([t[1] for t in trows], device=dev)
+                    lp = _tok_logp(logits[r, rr], tok_mask, tk)
+                    for (_, _, j), v in zip(trows, lp):
+                        tok_out[i][j] = v if tok_out[i][j] is None else tok_out[i][j] + v
+                if srows:
+                    rr = torch.tensor([t[0] for t in srows], device=dev)
+                    lq, l1q = _stop_terms(logits[r, rr], stop_mask, eos_mask)
+                    for k_, (_, j) in enumerate(srows):
+                        q_out[i][j], c_out[i][j] = lq[k_], l1q[k_]
+    zero = torch.zeros((), device=dev)
+    pack = lambda out: torch.stack([torch.stack([v if v is not None else zero for v in row]) for row in out])  # noqa: E731
+    return pack(tok_out), pack(q_out), pack(c_out)
+
+
+def taken(batch, q_lp, c_lp):
+    """[n, J] log-probability of the stop decision each sample took at each block start (0 without a decision)."""
+    stopped = batch.stopped.to(q_lp.device)
+    ev = batch.stop_eval.to(q_lp.device)
+    return torch.where(ev, torch.where(stopped, q_lp, c_lp), torch.zeros_like(q_lp))
+
+
+def replay_sequential(sd, batch, allowed_ids=None):
+    """Call-by-call replay with a KV cache, the way sample() ran: a slow reference for the tests."""
+    from transformers.cache_utils import DynamicCache
+    model, B, mask_id = sd.model, batch.block, sd.mask_id
+    dev = next(model.parameters()).device
+    tok_mask, stop_mask, eos_mask = vocab_masks(model.config.vocab_size, sd.eos_ids, mask_id, allowed_ids, dev)
+    n, J = batch.n_filled.shape
+    first, x = batch.first_block, batch.x.to(dev)
+    tok_lp = torch.zeros(n, J, dtype=torch.float64)
+    q_lp = torch.zeros(n, J, dtype=torch.float64)
+    c_lp = torch.zeros(n, J, dtype=torch.float64)
+    cache = DynamicCache()
+    with torch.no_grad():
+        if first > 0:
+            model(x[:, :first * B], attention_mask=_block_mask(first, B, dev)[None], use_cache=True, store_kv=True,
+                  position_ids=torch.arange(first * B, device=dev)[None].expand(n, -1), past_key_values=cache)
+        for j in range(J):
+            b = first + j
+            sl = slice(b * B, (b + 1) * B)
+            attn = torch.ones(1, B, (b + 1) * B, dtype=torch.bool, device=dev)
+            pos = torch.arange(b * B, (b + 1) * B, device=dev)[None].expand(n, -1)
+            states = [_block_start(batch, i, j, mask_id) for i in range(n)]
+            n_iter = max(1, int(batch.n_filled[:, j].max()))
+            for t in range(n_iter):
+                cur = torch.stack([st if t < max(int(batch.n_filled[i, j]), 1) else x[i, sl].cpu()
+                                   for i, st in enumerate(states)]).to(dev)
+                logits = model(cur, attention_mask=attn, position_ids=pos, past_key_values=cache, use_cache=True,
+                               store_kv=False).logits.float()
+                for i in range(n):
+                    if t == 0 and batch.stop_eval[i, j]:
+                        lq, l1q = _stop_terms(logits[i, int(batch.stop_pos[i, j])][None], stop_mask, eos_mask)
+                        q_lp[i, j], c_lp[i, j] = float(lq), float(l1q)
+                    if t < int(batch.n_filled[i, j]):
+                        q = int(batch.order[i, j, t])
+                        tk = int(batch.x[i, b * B + q])
+                        tok_lp[i, j] += float(_tok_logp(logits[i, q][None], tok_mask, torch.tensor([tk], device=dev)))
+                        states[i] = states[i].clone()
+                        states[i][q] = tk
+            model(x[:, sl], attention_mask=attn, position_ids=pos, past_key_values=cache, use_cache=True,
+                  store_kv=True)
+    return tok_lp, q_lp, c_lp
+
+
+def from_text(sd, prompt_ids, answer_ids, allowed_ids=None, min_new=0, pad_id=None, generator=None):
+    """A Batch of one sample whose trajectory writes answer_ids, with a random fill order in each block (P_B).
+
+    The answer is padded with pad_id up to the next block boundary, since a continuing block cannot hold an end
+    token, and the trajectory stops at that boundary. Used for replay-buffer and dataset answers.
+    """
+    B, P = sd.block, len(prompt_ids)
+    ans = list(answer_ids)
+    end = P + len(ans)
+    if end % B:
+        if pad_id is None:
+            raise ValueError("the answer does not end on a block boundary and no pad_id was given")
+        ans += [pad_id] * (B - end % B)
+    first = P // B
+    L = P + len(ans) + B                       # one more block for the stop decision
+    J = L // B - first
+    x = torch.full((1, L), sd.mask_id, dtype=torch.long)
+    x[0, :P] = torch.as_tensor(prompt_ids)
+    x[0, P:P + len(ans)] = torch.as_tensor(ans)
+    x[0, P + len(ans):] = sd.eos_ids[0]
+    fixed = torch.zeros(1, L, dtype=torch.bool)
+    fixed[0, :P] = True
+    order = torch.full((1, J, B), -1, dtype=torch.long)
+    n_filled = torch.zeros(1, J, dtype=torch.long)
+    stop_eval = torch.zeros(1, J, dtype=torch.bool)
+    stopped = torch.zeros(1, J, dtype=torch.bool)
+    stop_pos = torch.full((1, J), -1, dtype=torch.long)
+    for j in range(J):
+        b = first + j
+        free = [q for q in range(B) if not bool(fixed[0, b * B + q])]
+        gen_before = b * B - P
+        if j == J - 1:
+            stop_eval[0, j], stopped[0, j], stop_pos[0, j] = True, True, free[0]
+            continue
+        if gen_before >= min_new and free:
+            stop_eval[0, j], stop_pos[0, j] = True, free[0]
+        perm = torch.randperm(len(free), generator=generator).tolist()
+        for t, k in enumerate(perm):
+            order[0, j, t] = free[k]
+        n_filled[0, j] = len(free)
+    return Batch(x=x, fixed=fixed, prompt_len=P, block=B, first_block=first, order=order, n_filled=n_filled,
+                 stop_eval=stop_eval, stopped=stopped, stop_pos=stop_pos, terminated=torch.tensor([True]),
+                 end_block=torch.tensor([J - 1]), rec_tok_lp=torch.zeros(1, J, dtype=torch.float64), rec_stop_lp=torch.zeros(1, J, dtype=torch.float64),
+                 temperature=1.0)
+
+
+def concat(batches):
+    """One Batch from several of the same prompt, padding the block and position dimensions."""
+    J = max(b.n_blocks for b in batches)
+    L = max(b.x.shape[1] for b in batches)
+
+    def pad(t, width, value):
+        out = torch.full((t.shape[0], width) + tuple(t.shape[2:]), value, dtype=t.dtype)
+        out[:, :t.shape[1]] = t
+        return out
+
+    cat = lambda name, width, value: torch.cat([pad(getattr(b, name), width, value) for b in batches])  # noqa: E731
+    return Batch(x=cat("x", L, 0), fixed=cat("fixed", L, False), prompt_len=batches[0].prompt_len,
+                 block=batches[0].block, first_block=batches[0].first_block, order=cat("order", J, -1),
+                 n_filled=cat("n_filled", J, 0), stop_eval=cat("stop_eval", J, False), stopped=cat("stopped", J, False),
+                 stop_pos=cat("stop_pos", J, -1), terminated=torch.cat([b.terminated for b in batches]),
+                 end_block=torch.cat([b.end_block for b in batches]), rec_tok_lp=cat("rec_tok_lp", J, 0.0),
+                 rec_stop_lp=cat("rec_stop_lp", J, 0.0), temperature=batches[0].temperature)
+
+
+def stop_points(batch, i):
+    """Sample i's stopping points: the starts of the blocks where it took a stop decision, up to its end, plus the end
+    of its last block if it was cut off (a forced stop there, as the left-to-right trainer treats a cut-off answer)."""
+    je = int(batch.end_block[i])
+    pts = [j for j in range(je + 1) if bool(batch.stop_eval[i, j])]
+    if not bool(batch.terminated[i]):
+        pts.append(je + 1)
+    return pts
+
+
+def prefix_len(batch, j):
+    """Generated tokens before the start of generated block j."""
+    return max(0, (batch.first_block + j) * batch.block - batch.prompt_len)
+
+
+def seq_logp(batch, tok_lp, q_lp, c_lp):
+    """[n] log P_F of each trajectory without the position terms, which are constants that P_B cancels."""
+    return (tok_lp + taken(batch, q_lp, c_lp)).sum(1)
+
+
+def subtb_inputs(batch, tok_lp, q_lp, c_lp, log_r, reward_temp):
+    """Inputs of losses.subtb_loss (Hu et al., ICLR 2024, Eq. 3) at the block starts of each trajectory.
+
+    log_r[i][j]: the untempered log reward of sample i's text before block j, for every j in stop_points(batch, i).
+    log F at a point is log_r / reward_temp - log q(stop), with log q = 0 at a forced end. The segment between two
+    consecutive points sums the continue terms and the token terms of the blocks between them. Returns log_f [n, S],
+    seg [n, S - 1] and n_states.
+    """
+    import torch.nn.functional as F
+    dev = tok_lp.device
+    cont = torch.where(batch.stop_eval.to(dev) & ~batch.stopped.to(dev), c_lp, torch.zeros_like(c_lp))
+    trans = tok_lp + cont
+    rows_f, rows_s, n_states = [], [], []
+    for i in range(tok_lp.shape[0]):
+        pts = stop_points(batch, i)
+        je = int(batch.end_block[i])
+        f = []
+        for j in pts:
+            lq = q_lp[i, j] if j <= je and bool(batch.stop_eval[i, j]) else tok_lp.new_zeros(())
+            f.append(tok_lp.new_tensor(float(log_r[i][j])) / reward_temp - lq)
+        rows_f.append(torch.stack(f))
+        segs = [trans[i, a:b].sum() for a, b in zip(pts[:-1], pts[1:])]
+        rows_s.append(torch.stack(segs) if segs else tok_lp.new_zeros(0))
+        n_states.append(len(pts))
+    S = max(2, max(n_states))
+    log_f = torch.stack([F.pad(r, (0, S - r.numel())) for r in rows_f])
+    seg = torch.stack([F.pad(r, (0, S - 1 - r.numel())) for r in rows_s])
+    return log_f, seg, n_states

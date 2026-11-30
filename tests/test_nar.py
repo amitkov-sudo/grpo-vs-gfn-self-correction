@@ -1,0 +1,180 @@
+"""Checks of the non-autoregressive sampler and replay (selfcorrect/nar.py) on a tiny random SDAR, on the CPU."""
+import itertools
+import math
+
+import pytest
+
+torch = pytest.importorskip("torch")
+transformers = pytest.importorskip("transformers")
+if not transformers.__version__.startswith("4.52."):
+    pytest.skip("SDAR's modeling code needs transformers 4.52 (it imports LossKwargs)", allow_module_level=True)
+
+from selfcorrect import nar, sdar  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def sd(tmp_path_factory):
+    return sdar.tiny_sdar(tmp_path_factory.mktemp("standin"))
+
+
+def _gen(seed):
+    return torch.Generator().manual_seed(seed)
+
+
+PROMPT = [3, 7, 11, 2, 5, 9]          # 6 tokens: the first generated block holds the last 2
+
+
+def test_sampler_keeps_prompt_and_forced_tokens_and_pads_after_a_stop(sd):
+    forced = [{0: 13, 1: 14} if i % 2 else {} for i in range(6)]
+    b = nar.sample(sd, PROMPT, 6, max_new=20, temperature=1.0, forced=forced, generator=_gen(0))
+    P, B = len(PROMPT), sd.block
+    assert b.prompt_len == P and b.first_block == P // B
+    assert (b.x[:, :P] == torch.tensor(PROMPT)).all()
+    for i in range(6):
+        if forced[i]:
+            assert b.x[i, P].item() == 13 and b.x[i, P + 1].item() == 14
+            assert not b.stopped[i, 0]                       # the behaviour policy writes the forced tokens first
+            assert b.order[i, 0, :2].tolist() == [P % B, P % B + 1]
+        ans = b.answer_ids(i)
+        assert sd.mask_id not in ans and not set(ans) & set(sd.eos_ids)
+        if b.terminated[i]:
+            jb = int(b.end_block[i])
+            tail = b.x[i, (b.first_block + jb) * B:]
+            assert set(tail.tolist()) <= set(sd.eos_ids)
+        for j in range(int(b.end_block[i]) + (0 if b.terminated[i] else 1)):
+            filled = b.order[i, j, :int(b.n_filled[i, j])].tolist()
+            assert len(set(filled)) == len(filled) and all(0 <= q < B for q in filled)
+
+
+def test_replay_matches_the_sampler_and_a_call_by_call_replay(sd):
+    b = nar.sample(sd, PROMPT, 5, max_new=16, temperature=1.0, generator=_gen(1))
+    tok, q, c = nar.replay(sd, b, with_grad=False, micro_batch=2)
+    tok_s, q_s, c_s = nar.replay_sequential(sd, b)
+    assert torch.allclose(tok.double(), b.rec_tok_lp, atol=1e-4)
+    assert torch.allclose(nar.taken(b, q, c).double(), b.rec_stop_lp, atol=1e-4)
+    assert torch.allclose(tok.double(), tok_s, atol=1e-4)
+    assert torch.allclose(q.double(), q_s, atol=1e-4) and torch.allclose(c.double(), c_s, atol=1e-4)
+    ev = b.stop_eval
+    assert torch.allclose(torch.logaddexp(q[ev], c[ev]), torch.zeros(int(ev.sum())), atol=1e-5)  # q + (1 - q) = 1
+
+
+def test_replay_of_tempered_samples_reads_temperature_one(sd):
+    b = nar.sample(sd, PROMPT, 4, max_new=12, temperature=1.8, allowed_ids=range(0, 20), generator=_gen(2))
+    assert all(t < 20 for i in range(4) for t in b.answer_ids(i))
+    tok, q, c = nar.replay(sd, b, allowed_ids=range(0, 20), with_grad=False)
+    tok_s, q_s, c_s = nar.replay_sequential(sd, b, allowed_ids=range(0, 20))
+    assert torch.allclose(tok.double(), b.rec_tok_lp, atol=1e-4)
+    assert torch.allclose(nar.taken(b, q, c).double(), b.rec_stop_lp, atol=1e-4)
+    assert torch.allclose(tok.double(), tok_s, atol=1e-4) and torch.allclose(q.double(), q_s, atol=1e-4)
+
+
+def _manual(sd2, prompt, order, tokens, stop):
+    """A one-block Batch: either a stop at the block's start, or a fill in `order` with `tokens`, then a cut-off."""
+    B = sd2.block
+    P = len(prompt)
+    x = torch.full((1, P + B), sd2.eos_ids[0] if stop else 0, dtype=torch.long)
+    x[0, :P] = torch.tensor(prompt)
+    if not stop:
+        for q, t in zip(order, tokens):
+            x[0, P + q] = t
+    fixed = torch.zeros(1, P + B, dtype=torch.bool)
+    fixed[0, :P] = True
+    o = torch.full((1, 1, B), -1, dtype=torch.long)
+    if not stop:
+        o[0, 0, :len(order)] = torch.tensor(order)
+    return nar.Batch(x=x, fixed=fixed, prompt_len=P, block=B, first_block=P // B, order=o,
+                     n_filled=torch.tensor([[0 if stop else B]]), stop_eval=torch.tensor([[True]]),
+                     stopped=torch.tensor([[stop]]), stop_pos=torch.tensor([[0]]), terminated=torch.tensor([stop]),
+                     end_block=torch.tensor([0]), rec_tok_lp=torch.zeros(1, 1, dtype=torch.float64),
+                     rec_stop_lp=torch.zeros(1, 1, dtype=torch.float64), temperature=1.0)
+
+
+def test_the_forward_policy_sums_to_one_over_every_outcome(sd):
+    sd2 = sdar.SDAR(sd.model, None, sd.mask_id, sd.eos_ids, block=2)
+    allowed, prompt = [4, 5, 6], [3, 7]
+    total = 0.0
+    m = _manual(sd2, prompt, [], [], True)
+    tok, q, c = nar.replay(sd2, m, allowed_ids=allowed, with_grad=False)
+    total += math.exp(float(nar.taken(m, q, c).sum()))
+    for order in itertools.permutations(range(2)):
+        for tokens in itertools.product(allowed, repeat=2):
+            m = _manual(sd2, prompt, list(order), list(tokens), False)
+            tok, q, c = nar.replay(sd2, m, allowed_ids=allowed, with_grad=False)
+            total += math.exp(float(tok.sum() + nar.taken(m, q, c).sum()) + math.log(1 / 2) + math.log(1 / 1))
+    assert abs(total - 1.0) < 1e-5
+
+
+def test_from_text_pads_to_the_block_boundary_and_stops_there(sd):
+    b = nar.from_text(sd, PROMPT, [20, 21, 22, 23, 24], pad_id=30, generator=_gen(3))
+    ans = b.answer_ids(0)
+    assert ans[:5] == [20, 21, 22, 23, 24] and set(ans[5:]) == {30}
+    assert (len(PROMPT) + len(ans)) % sd.block == 0
+    assert bool(b.terminated[0]) and bool(b.stopped[0, int(b.end_block[0])])
+    tok, q, c = nar.replay(sd, b, with_grad=False)
+    assert torch.isfinite(tok).all() and torch.isfinite(q).all() and torch.isfinite(c).all()
+
+
+def test_gradients_reach_the_lora_adapter_and_the_reference_is_the_base_model(sd):
+    peft = pytest.importorskip("peft")
+    model = peft.get_peft_model(sd.model, peft.LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0,
+                                                          target_modules=["q_proj", "k_proj", "v_proj", "o_proj"]))
+    sdp = sdar.SDAR(model, None, sd.mask_id, sd.eos_ids)
+    b = nar.sample(sdp, PROMPT, 3, max_new=12, generator=_gen(4))
+    tok, q, c = nar.replay(sdp, b, with_grad=True)
+    (-nar.seq_logp(b, tok, q, c).sum()).backward()
+    grads = [p.grad for n, p in model.named_parameters() if "lora_B" in n]
+    assert grads and all(g is not None and torch.isfinite(g).all() for g in grads)
+    assert any(float(g.abs().sum()) > 0 for g in grads)
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            if "lora_B" in n:
+                p.add_(0.1)
+    on = nar.replay(sdp, b, with_grad=False)[0]
+    off = nar.replay(sdp, b, with_grad=False, adapter_off=True)[0]
+    with model.disable_adapter():
+        base = nar.replay_sequential(sdp, b)[0]
+    assert torch.allclose(off.double(), base, atol=1e-4) and not torch.allclose(on, off, atol=1e-3)
+    model.unload()
+
+
+def test_concat_keeps_each_sample_s_end(sd):
+    a = nar.sample(sd, PROMPT, 2, max_new=8, generator=_gen(5))
+    c = nar.from_text(sd, PROMPT, [20, 21, 22, 23, 24, 25, 26], pad_id=30, generator=_gen(6))
+    both = nar.concat([a, c])
+    assert both.x.shape[0] == 3 and both.end_block.tolist() == a.end_block.tolist() + c.end_block.tolist()
+    tok = nar.replay(sd, both, with_grad=False)[0]
+    t1 = nar.replay(sd, a, with_grad=False)[0]
+    t2 = nar.replay(sd, c, with_grad=False)[0]
+    assert torch.allclose(tok[:2, :t1.shape[1]], t1, atol=1e-5) and torch.allclose(tok[2, :t2.shape[1]], t2[0], atol=1e-5)
+
+
+def test_subtb_inputs_give_zero_loss_for_a_consistent_flow_and_cover_every_transition(sd):
+    from selfcorrect import losses
+    b = nar.sample(sd, PROMPT, 4, max_new=16, generator=_gen(7))
+    tok, q, c = nar.replay(sd, b, with_grad=False)
+    T = 0.7
+    log_r = []
+    for i in range(4):                 # choose rewards so that log F_k + seg_k = log F_(k+1) at every pair
+        pts = nar.stop_points(b, i)
+        je = int(b.end_block[i])
+        lq = lambda j: float(q[i, j]) if j <= je and bool(b.stop_eval[i, j]) else 0.0  # noqa: E731
+        trans = tok[i] + torch.where(b.stop_eval[i] & ~b.stopped[i], c[i], torch.zeros_like(c[i]))
+        f, vals = 1.5, {}
+        for k, j in enumerate(pts):
+            if k:
+                f += float(trans[pts[k - 1]:j].sum())
+            vals[j] = (f + lq(j)) * T
+        log_r.append(vals)
+    log_f, seg, n_states = nar.subtb_inputs(b, tok, q, c, log_r, T)
+    w = losses.subtb_weight_sum(n_states)
+    if w:
+        assert float(losses.subtb_loss(log_f, seg, n_states, w)) < 1e-8
+        log_r[0] = {j: v + 1.0 for j, v in log_r[0].items()}
+        log_r[0][nar.stop_points(b, 0)[-1]] -= 2.0
+        log_f, seg, n_states = nar.subtb_inputs(b, tok, q, c, log_r, T)
+        assert float(losses.subtb_loss(log_f, seg, n_states, w)) > 1e-3 or n_states[0] < 2
+    for i in range(4):                 # the segments sum to the trajectory's log-probability from the first point on
+        pts = nar.stop_points(b, i)
+        if pts and pts[0] == 0 and len(pts) > 1:
+            full = float(nar.seq_logp(b, tok, q, c)[i]) - (float(q[i, pts[-1]]) if b.terminated[i] else 0.0)
+            assert abs(float(seg[i, :n_states[i] - 1].sum()) - full) < 1e-4
