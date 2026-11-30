@@ -8,6 +8,10 @@
 #   bash scripts/sagemaker/launch.sh start | stop     start or stop the instance (a start runs the job unless done)
 #   bash scripts/sagemaker/launch.sh status           instance state, job status, last log lines, latest steps
 #   bash scripts/sagemaker/launch.sh fetch [DIR]      download s3://$BUCKET/final/ to DIR (default ./aws-results)
+#   bash scripts/sagemaker/launch.sh lifecycle        store the current onstart.sh as the lifecycle configuration
+#   bash scripts/sagemaker/launch.sh next FILE        the next queue on the stopped instance: fill FILE's __COMMIT__,
+#                                                     __BUCKET__ and __REGION__, store onstart.sh, upload FILE as
+#                                                     queue.env with job.sh, and start the instance
 #
 # Settings: AWS_PROFILE (default algoverse), REGION (us-east-2), NAME (algoverse-subtb), BUCKET
 # (algoverse-subtb-<account id>-use2), ROLE_NAME (AlgoverseSubtbNotebookRole), INSTANCE_TYPE (ml.g6.xlarge),
@@ -27,6 +31,14 @@ BUCKET="${BUCKET:-algoverse-subtb-${ACCOUNT}-use2}"
 LIFECYCLE="${NAME}-onstart"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
+
+store_lifecycle() {
+    sed -e "s|__BUCKET__|$BUCKET|g" -e "s|__REGION__|$REGION|g" "$HERE/onstart.sh" > "$TMP/onstart.sh"
+    local content
+    content=$(base64 < "$TMP/onstart.sh" | tr -d '\n')
+    aws sagemaker update-notebook-instance-lifecycle-config \
+        --notebook-instance-lifecycle-config-name "$LIFECYCLE" --on-start "Content=$content"
+}
 
 state() { aws sagemaker describe-notebook-instance --notebook-instance-name "$NAME" \
     --query NotebookInstanceStatus --output text 2> /dev/null || echo "absent"; }
@@ -125,10 +137,38 @@ if steps:
           f"GPU peak {s.get('gpu_peak_gb', '?')} GB")
 if evals:
     e = evals[-1]
-    print(f"{run}: eval step {e['step']}: fixed {e.get('fix_rate_count')}, false alarms {e.get('false_alarms')}, "
-          f"clean right {e.get('clean_right_count')}, eval time {e.get('t_eval')} s")
+    if "3" in e:      # arithmetic: majority vote over 10 samples by operand count
+        print(f"{run}: eval step {e['step']}: vote " + ", ".join(f"{k} numbers {e[k]['vote']}" for k in ("3", "4", "5")
+                                                                  if k in e) + f", eval time {e.get('t_eval')} s")
+    else:
+        print(f"{run}: eval step {e['step']}: fixed {e.get('fix_rate_count')}, false alarms {e.get('false_alarms')}, "
+              f"clean right {e.get('clean_right_count')}, eval time {e.get('t_eval')} s")
 EOF
         done
+        ;;
+    lifecycle)
+        store_lifecycle
+        echo "lifecycle configuration $LIFECYCLE updated; it applies from the next start"
+        ;;
+    next)
+        [ -f "${2:-}" ] || { echo "usage: launch.sh next QUEUE_ENV_FILE"; exit 1; }
+        st=$(state)
+        if [ "$st" != Stopped ]; then echo "instance $NAME is $st; the next queue starts only from a stopped instance"; exit 1; fi
+        last=$(aws s3 cp "s3://$BUCKET/live/STATUS" - 2> /dev/null | awk '{print $1}' || true)
+        echo "last queue status: ${last:-none}"
+        if [ "$last" = running ]; then echo "the last queue wrote no final status; read job.log before starting another"; exit 1; fi
+        git -C "$HERE/../.." fetch -q origin
+        commit=${COMMIT:-$(git -C "$HERE/../.." rev-parse origin/main)}
+        if ! git -C "$HERE/../.." merge-base --is-ancestor "$commit" origin/main; then
+            echo "commit $commit is not on origin/main; push it first"; exit 1
+        fi
+        sed -e "s|__COMMIT__|$commit|g" -e "s|__BUCKET__|$BUCKET|g" -e "s|__REGION__|$REGION|g" "$2" > "$TMP/queue.env"
+        if grep -q '__[A-Z]*__' "$TMP/queue.env"; then echo "an unfilled placeholder is left in $2"; exit 1; fi
+        store_lifecycle
+        aws s3 cp "$TMP/queue.env" "s3://$BUCKET/control/queue.env" --only-show-errors
+        aws s3 cp "$HERE/job.sh" "s3://$BUCKET/control/job.sh" --only-show-errors
+        aws sagemaker start-notebook-instance --notebook-instance-name "$NAME"
+        echo "starting $NAME: $(grep -E '^(QUEUE_SET|QUEUE_ID|SEEDS|STEPS|MAX_HOURS_TOTAL)=' "$TMP/queue.env" | tr '\n' ' ')"
         ;;
     fetch)
         DEST="${2:-./aws-results}"

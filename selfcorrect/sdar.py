@@ -14,6 +14,11 @@ from pathlib import Path
 
 import torch
 
+# transformers swaps SDAR's RMSNorm for a Hub kernel when the `kernels` package is installed. Blocking that import keeps
+# the model on its own code (code/sdar-check-2026-11-14 uninstalled the package for the same reason).
+if "kernels" not in sys.modules:
+    sys.modules["kernels"] = None
+
 SDAR_REPO = "JetLM/SDAR-1.7B-Chat"
 SDAR_REVISION = "14fcc4b796f05b9a11aa565b2353199af757d079"
 MODELING_SHA256 = "1b274a20da0952ea3f2d07274669da8a94a70f6c3c1614366b4d8e5128c9eb7a"
@@ -128,11 +133,12 @@ def vendored_classes(standin_root):
     return cfg_mod.SDARConfig, model_mod.SDARForCausalLM
 
 
-def tiny_sdar(standin_root, vocab_size=48, hidden=32, layers=2, heads=4, kv_heads=2, seed=0):
+def tiny_sdar(standin_root, vocab_size=48, hidden=32, layers=2, heads=4, kv_heads=2, seed=0, mask_id=None,
+              eos_ids=None):
     """A random SDAR with the real architecture and a small vocabulary.
 
-    The mask id is vocab_size - 1 and the end ids are vocab_size - 2 and vocab_size - 3, so tests can use the
-    ids below them as ordinary tokens.
+    By default the mask id is vocab_size - 1 and the end ids are vocab_size - 2 and vocab_size - 3, so tests can use
+    the ids below them as ordinary tokens. A smoke run with the real tokenizer passes its mask and end ids.
     """
     SDARConfig, SDARForCausalLM = vendored_classes(standin_root)
     cfg = SDARConfig(vocab_size=vocab_size, hidden_size=hidden, intermediate_size=2 * hidden,
@@ -142,4 +148,5 @@ def tiny_sdar(standin_root, vocab_size=48, hidden=32, layers=2, heads=4, kv_head
     cfg._attn_implementation = "sdpa"
     torch.manual_seed(seed)
     model = SDARForCausalLM(cfg).eval()
-    return SDAR(model, None, vocab_size - 1, (vocab_size - 2, vocab_size - 3))
+    return SDAR(model, None, vocab_size - 1 if mask_id is None else mask_id,
+                (vocab_size - 2, vocab_size - 3) if eos_ids is None else tuple(eos_ids))

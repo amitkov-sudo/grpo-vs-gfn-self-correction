@@ -125,12 +125,16 @@ class LikelihoodReward:
     """
 
     def __init__(self, model, tok, prompt_text, allowed_ids, eos_ids, micro_batch=32):
+        """allowed_ids None: no restriction, every token of the working is scored on the full vocabulary."""
         self.model, self.tok, self.mb = model.eval(), tok, micro_batch
         self.dev = next(model.parameters()).device
-        self.prompt_ids = encode(tok, prompt_text)
+        self.prompt_ids = encode(tok, prompt_text) if prompt_text else []
         V = model.config.vocab_size
-        self.nice = torch.zeros(V, dtype=torch.bool, device=self.dev)
-        self.nice[torch.as_tensor(list(allowed_ids) + list(eos_ids), device=self.dev)] = True
+        if allowed_ids is None:
+            self.nice = torch.ones(V, dtype=torch.bool, device=self.dev)
+        else:
+            self.nice = torch.zeros(V, dtype=torch.bool, device=self.dev)
+            self.nice[torch.as_tensor(list(allowed_ids) + list(eos_ids), device=self.dev)] = True
 
     @torch.no_grad()
     def _score(self, base_ids, conts, n_nice):
@@ -175,8 +179,11 @@ class LikelihoodReward:
     def log_rewards(self, query, sol, answers, prefix_lens):
         """answers: list of token lists (the working); prefix_lens[i]: lengths at which to score answer i.
         Returns, per answer, a list of untempered log R values, one per prefix length."""
-        base = self.prompt_ids + encode(self.tok, query + " ")
-        y = encode(self.tok, sol)
+        return self.log_rewards_ids(self.prompt_ids + encode(self.tok, query + " "), encode(self.tok, sol), answers,
+                                    prefix_lens)
+
+    def log_rewards_ids(self, base, y, answers, prefix_lens):
+        """log_rewards with the prompt X and the answer sentence Y given as token ids."""
         z_terms = self._score(base, answers, [len(a) for a in answers])
         conts, owners = [], []
         for i, (a, ps) in enumerate(zip(answers, prefix_lens)):

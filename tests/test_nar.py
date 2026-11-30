@@ -68,8 +68,9 @@ def test_replay_of_tempered_samples_reads_temperature_one(sd):
     assert torch.allclose(tok.double(), tok_s, atol=1e-4) and torch.allclose(q.double(), q_s, atol=1e-4)
 
 
-def _manual(sd2, prompt, order, tokens, stop):
-    """A one-block Batch: either a stop at the block's start, or a fill in `order` with `tokens`, then a cut-off."""
+def _manual(sd2, prompt, order, tokens, stop, steps=None):
+    """A one-block Batch: either a stop at the block's start, or a fill in `order` with `tokens`, then a cut-off.
+    steps[t] is the step that fills order[t] (default: one position per step)."""
     B = sd2.block
     P = len(prompt)
     x = torch.full((1, P + B), sd2.eos_ids[0] if stop else 0, dtype=torch.long)
@@ -80,9 +81,11 @@ def _manual(sd2, prompt, order, tokens, stop):
     fixed = torch.zeros(1, P + B, dtype=torch.bool)
     fixed[0, :P] = True
     o = torch.full((1, 1, B), -1, dtype=torch.long)
+    so = torch.full((1, 1, B), -1, dtype=torch.long)
     if not stop:
         o[0, 0, :len(order)] = torch.tensor(order)
-    return nar.Batch(x=x, fixed=fixed, prompt_len=P, block=B, first_block=P // B, order=o,
+        so[0, 0, :len(order)] = torch.tensor(steps if steps is not None else list(range(len(order))))
+    return nar.Batch(x=x, fixed=fixed, prompt_len=P, block=B, first_block=P // B, order=o, step_of=so,
                      n_filled=torch.tensor([[0 if stop else B]]), stop_eval=torch.tensor([[True]]),
                      stopped=torch.tensor([[stop]]), stop_pos=torch.tensor([[0]]), terminated=torch.tensor([stop]),
                      end_block=torch.tensor([0]), rec_tok_lp=torch.zeros(1, 1, dtype=torch.float64),
@@ -178,3 +181,54 @@ def test_subtb_inputs_give_zero_loss_for_a_consistent_flow_and_cover_every_trans
         if pts and pts[0] == 0 and len(pts) > 1:
             full = float(nar.seq_logp(b, tok, q, c)[i]) - (float(q[i, pts[-1]]) if b.terminated[i] else 0.0)
             assert abs(float(seg[i, :n_states[i] - 1].sum()) - full) < 1e-4
+
+
+@pytest.mark.parametrize("tps", [2, 3])
+def test_multi_token_steps_replay_exactly_and_keep_forced_tokens_first(sd, tps):
+    forced = [{0: 13, 1: 14, 2: 15} if i % 2 else {} for i in range(4)]
+    b = nar.sample(sd, PROMPT, 4, max_new=20, forced=forced, generator=_gen(8), tokens_per_step=tps)
+    P = len(PROMPT)
+    for i in (1, 3):
+        assert b.x[i, P:P + 3].tolist() == [13, 14, 15]
+    for i in range(4):
+        for j in range(b.n_blocks):
+            steps = b.step_of[i, j, :int(b.n_filled[i, j])].tolist()
+            assert steps == sorted(steps) and all(steps.count(k) <= tps for k in set(steps))
+    tok, q, c = nar.replay(sd, b, with_grad=False)
+    tok_s, q_s, c_s = nar.replay_sequential(sd, b)
+    assert torch.allclose(tok.double(), b.rec_tok_lp, atol=1e-4) and torch.allclose(tok.double(), tok_s, atol=1e-4)
+    assert torch.allclose(nar.taken(b, q, c).double(), b.rec_stop_lp, atol=1e-4)
+
+
+def test_two_token_steps_sum_to_one_over_every_outcome(sd):
+    """A block of 3 free positions filled 2 then 1: P_F picks the pair uniformly (1/3) and draws both tokens."""
+    sd3 = sdar.SDAR(sd.model, None, sd.mask_id, sd.eos_ids, block=3)
+    allowed, prompt = [4, 5], [3, 7, 9]
+    m = _manual(sd3, prompt, [], [], True)
+    tok, q, c = nar.replay(sd3, m, allowed_ids=allowed, with_grad=False)
+    total = math.exp(float(nar.taken(m, q, c).sum()))
+    for pair in itertools.combinations(range(3), 2):
+        last = [p_ for p_ in range(3) if p_ not in pair]
+        for tokens in itertools.product(allowed, repeat=3):
+            m = _manual(sd3, prompt, list(pair) + last, list(tokens), False, steps=[0, 0, 1])
+            tok, q, c = nar.replay(sd3, m, allowed_ids=allowed, with_grad=False)
+            total += math.exp(float(tok.sum() + nar.taken(m, q, c).sum()) + math.log(1 / 3))
+    assert abs(total - 1.0) < 1e-5
+
+
+def test_greedy_decoding_is_deterministic_and_stops_on_its_own(sd):
+    a = nar.sample(sd, PROMPT, 2, max_new=16, temperature=0, generator=_gen(9), tokens_per_step=2)
+    b = nar.sample(sd, PROMPT, 2, max_new=16, temperature=0, generator=_gen(10), tokens_per_step=2)
+    assert torch.equal(a.x, b.x)
+    assert a.answer_ids(0) == a.answer_ids(1)
+
+
+def test_stop_points_keep_the_first_and_last_and_space_the_rest(sd):
+    b = nar.from_text(sd, PROMPT, list(range(20, 44)) + [20] * 6, pad_id=30, generator=_gen(11))
+    full = nar.stop_points(b, 0)
+    capped = nar.stop_points(b, 0, max_states=4)
+    assert len(full) > 4 and len(capped) == 4 and capped[0] == full[0] and capped[-1] == full[-1]
+    tok, q, c = nar.replay(sd, b, with_grad=False)
+    log_r = [{j: -float(j) for j in full}]
+    log_f, seg, n_states = nar.subtb_inputs(b, tok, q, c, log_r, 1.0, max_states=4)
+    assert n_states == [4] and abs(float(seg[0].sum()) - float(seg[0, :3].sum())) < 1e-9

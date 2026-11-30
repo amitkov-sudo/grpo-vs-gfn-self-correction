@@ -22,6 +22,14 @@
 #                     steps with 4 sampled answers per start plus greedy-only ones every 5 steps up to step 50,
 #                     20 location problems, 3 worked examples in the reward prompt, run 0 only, an 18.5-hour cap per
 #                     SubTB run and 11 hours per GRPO run (two runs per condition, 96 hours, fit a 100-hour machine timer).
+#   nar-fix           the subtb queue with SDAR-1.7B-Chat writing non-autoregressively (train/train_nar.py --task fix,
+#                     docs/fix-nar.md): SubTB with "Wait" answers, GRPO with "Wait" answers (T4), SubTB on own answers,
+#                     the frozen Qwen3-1.7B as reward and readout. Defaults: runs 0 and 1, 300 steps, 8 problems per step,
+#                     2 tokens per denoising step, evaluations every 50 steps, 16 hours per SubTB run, 12 per GRPO run.
+#   nar-arith         the full arithmetic run of docs/arith-nar.md: the GFlowNet (N1), GRPO on the same reward (N2) and
+#                     GRPO with an answer check (N3), 1,000 steps of 32 problems with 16 samples, run 0, 14 hours per run.
+#                     The non-autoregressive queues install their own pinned libraries in .venv-nar (transformers 4.52)
+#                     and resume an unfinished run from its last saved state instead of step 0.
 # Phase 1, poison and attack run seed 0 and then seed 1. A finished run (outputs/<run>/adapter exists) is skipped,
 # so `start` after a stop picks up where the queue left off; an unfinished run starts again from step 0. After
 # every run the script packs a new bundle.
@@ -61,6 +69,11 @@ SHOTS_TAG=""
 EXTRA_ARGS=${EXTRA_ARGS:-}
 SMOKE=${SMOKE:-}
 TOKENIZER=${TOKENIZER:-}
+TPS=${TPS:-}
+EVAL_N=${EVAL_N:-}
+TRAINER=train/train.py
+NAR=""
+NAR_PINS="transformers==4.52.4 tokenizers==0.21.1 huggingface-hub==0.33.0 peft==0.15.2 accelerate==1.7.0 safetensors==0.5.3"
 
 case "$QUEUE_SET" in
     phase1)
@@ -87,13 +100,45 @@ case "$QUEUE_SET" in
         EXTRA=(--location-n "${LOCATION_N:-20}")
         EVAL_SAMPLES=${EVAL_SAMPLES:-4}
         SEEDS=${SEEDS:-0}; STEPS=${STEPS:-300}; EVAL_EVERY=${EVAL_EVERY:-25}; PROMPTS=${PROMPTS:-8} ;;
+    nar-fix)
+        # Every setting is in docs/fix-nar.md, with each difference from the left-to-right subtb queue.
+        TRAINER=train/train_nar.py; NAR=1
+        REWARD_SHOTS=${REWARD_SHOTS:-3}
+        SUBTB_MAX_HOURS=${SUBTB_MAX_HOURS:-16}; GRPO_MAX_HOURS=${GRPO_MAX_HOURS:-12}
+        SHARED="--task fix --lora-rank 64 --lora-alpha 64 --lora-dropout 0.1 --weight-decay 0.01 --warmup 20 --grad-clip 1.0 --wrong-kind misread-first --exclude-reward-demos --eval-all-sc --tokens-per-step ${TPS:-2} --grad-checkpointing --save-checkpoints --resume"
+        SUBTB="$SHARED --method subtb --reward-shots $REWARD_SHOTS --reward-temp-start 1.1 --reward-temp-end 1.0 --reward-temp-horizon 150 --pf-temp-low 0.5 --pf-temp-high 1.2 --subtb-max-states 12 --max-hours $SUBTB_MAX_HOURS"
+        QUEUE=("SubTB-wait:$SUBTB --nudge 0.5"
+               "T4:$SHARED --method grpo --nudge 0.5 --max-hours $GRPO_MAX_HOURS"
+               "SubTB-own:$SUBTB")
+        EXTRA=(--location-n "${LOCATION_N:-20}")
+        SEEDS=${SEEDS:-"0 1"}; STEPS=${STEPS:-300}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
+        PROMPTS=${PROMPTS:-8}; K=${K:-8}; MICRO_BATCH=${MICRO_BATCH_NAR:-2} ;;
+    nar-arith)
+        # Every setting is in docs/arith-nar.md.
+        TRAINER=train/train_nar.py; NAR=1
+        ARITH_MAX_HOURS=${ARITH_MAX_HOURS:-14}
+        SHARED="--task arith --resume --save-checkpoints --max-hours $ARITH_MAX_HOURS"
+        QUEUE=("N1-GFlowNet:$SHARED --method subtb" "N2-GRPO:$SHARED --method grpo" "N3-GRPO-check:$SHARED --method grpo-check")
+        EXTRA=(--eval-n "${EVAL_N:-100}")
+        SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-1000}; EVAL_EVERY=${EVAL_EVERY:-100}; EVAL_SAMPLES=${EVAL_SAMPLES:-10}
+        PROMPTS=${PROMPTS:-32}; K=${K:-16}; MICRO_BATCH=${MICRO_BATCH_NAR:-16} ;;
     *)
-        echo "QUEUE_SET must be phase1, poison, attack or subtb"; exit 1 ;;
+        echo "QUEUE_SET must be phase1, poison, attack, subtb, nar-fix or nar-arith"; exit 1 ;;
 esac
 SEEDS=${SEEDS:-"0 1"}; STEPS=${STEPS:-60}; EVAL_EVERY=${EVAL_EVERY:-20}; EVAL_SAMPLES=${EVAL_SAMPLES:-8}
 if [ -n "$PROMPTS" ]; then EXTRA+=(--prompts "$PROMPTS"); fi
 if [ -n "$K" ]; then EXTRA+=(--k "$K"); fi
-if [ -n "$SMOKE" ]; then
+if [ -n "$NAR" ]; then
+    if [ -n "$SMOKE" ]; then
+        PREFIX="smoke-${QUEUE_SET}-"
+        COMMON=(--smoke --out outputs)
+        STEPS=2; EVAL_EVERY=2
+    else
+        PREFIX="${RUN_PREFIX:-${QUEUE_SET}-}"
+        COMMON=(--steps "$STEPS" --eval-every "$EVAL_EVERY" --eval-samples "$EVAL_SAMPLES" --micro-batch "$MICRO_BATCH"
+                --out outputs "${EXTRA[@]+"${EXTRA[@]}"}")
+    fi
+elif [ -n "$SMOKE" ]; then
     PREFIX="smoke-${QUEUE_SET}-"
     COMMON=(--task fix --smoke --eval-samples 2)
     if [ "$QUEUE_SET" = phase1 ] || [ "$QUEUE_SET" = subtb ]; then COMMON+=(--location-n 2); fi
@@ -105,6 +150,9 @@ else
 fi
 if [ -n "$TOKENIZER" ]; then COMMON+=(--tokenizer "$TOKENIZER"); fi
 if [ -n "$EXTRA_ARGS" ]; then read -r -a extra_args <<< "$EXTRA_ARGS"; COMMON+=("${extra_args[@]}"); fi
+
+RUN_PY="$PY"
+if [ -n "$NAR" ] && [ -z "$SMOKE" ]; then RUN_PY="$(pwd)/.venv-nar/bin/python"; fi
 
 mkdir -p outputs bundles
 LOG="outputs/${PREFIX}queue.log"
@@ -123,6 +171,15 @@ summary() {
 
 finished() {
     compgen -G "outputs/$1/adapter" > /dev/null || compgen -G "outputs/$1-*-*/adapter" > /dev/null
+}
+
+setup_nar() {
+    # The non-autoregressive queues pin transformers 4.52 (SDAR's code imports LossKwargs) in a venv of their own that
+    # still sees the GPU build of torch and the other packages of the main environment.
+    if [ ! -x .venv-nar/bin/python ]; then "$PY" -m venv --system-site-packages .venv-nar; fi
+    # shellcheck disable=SC2086
+    .venv-nar/bin/python -m pip install -q --no-cache-dir $NAR_PINS pytest
+    .venv-nar/bin/python -c "import torch, transformers; print('NAR stack: torch', torch.__version__, '| transformers', transformers.__version__, '| GPU:', torch.cuda.get_device_name(0), '| bfloat16:', torch.cuda.is_bf16_supported())"
 }
 
 setup() {
@@ -144,6 +201,7 @@ sys.exit(0 if v < (0, 16) else 1)
 EOF
     then "$PY" -m pip uninstall -q -y torchao; fi
     "$PY" -c "import torch; print('GPU:', torch.cuda.get_device_name(0), '| bfloat16:', torch.cuda.is_bf16_supported())"
+    if [ -n "$NAR" ]; then setup_nar; fi
 }
 
 SAGEMAKER_META=${SAGEMAKER_META:-/opt/ml/metadata/resource-metadata.json}
@@ -192,7 +250,7 @@ run_queue() {
             name="${PREFIX}${cond}-s${seed}"
             if finished "$name"; then echo "$(date '+%F %T') skip $name: finished before"; continue; fi
             echo "$(date '+%F %T') start $name"
-            if "$PY" train/train.py "${COMMON[@]}" "${flags[@]}" --seed "$seed" --run "$name"; then
+            if "$RUN_PY" "$TRAINER" "${COMMON[@]}" "${flags[@]}" --seed "$seed" --run "$name"; then
                 echo "$(date '+%F %T') finished $name"
             else
                 echo "$(date '+%F %T') FAILED $name; the queue moves on"
@@ -223,9 +281,16 @@ case "${1:-}" in
         if [ -n "$busy" ]; then echo "Another queue is running ($busy). Wait for it or stop it first."; exit 1; fi
         setup
         echo "CPU checks: offline tests and the smoke run"
-        "$PY" -m pytest -q tests
-        "$PY" train/train.py --smoke ${TOKENIZER:+--tokenizer "$TOKENIZER"} --out outputs/checks > outputs/checks.log 2>&1 \
-            || { echo "The smoke run failed; see outputs/checks.log"; exit 1; }
+        if [ -n "$NAR" ]; then
+            "$RUN_PY" -m pytest -q tests/test_nar.py tests/test_arith.py
+            task=$([ "$QUEUE_SET" = nar-fix ] && echo fix || echo arith)
+            "$RUN_PY" train/train_nar.py --smoke --task "$task" --out outputs/checks > outputs/checks.log 2>&1 \
+                || { echo "The smoke run failed; see outputs/checks.log"; exit 1; }
+        else
+            "$PY" -m pytest -q tests
+            "$PY" train/train.py --smoke ${TOKENIZER:+--tokenizer "$TOKENIZER"} --out outputs/checks > outputs/checks.log 2>&1 \
+                || { echo "The smoke run failed; see outputs/checks.log"; exit 1; }
+        fi
         nohup bash "$SCRIPT" run-queue >> "$LOG" 2>&1 &
         echo $! > "$PIDFILE"
         echo "Queue started (pid $!). Log: $LOG"

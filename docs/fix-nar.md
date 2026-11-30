@@ -1,0 +1,69 @@
+# The fix task with non-autoregressive decoding (`QUEUE_SET=nar-fix`)
+
+Written 30 November 2026. This is the experiment of `docs/subtb-full-run.md` with one change of model: SDAR-1.7B-Chat
+writes the continuation non-autoregressively, in blocks of 4 tokens filled in any order. `train/train_nar.py --task
+fix` runs it, and `scripts/a100_phase1.sh` queues it with `QUEUE_SET=nar-fix`.
+
+## What stays the same
+
+- The three conditions:
+  - SubTB with "Wait" answers (2 own at temperature 1, 2 own at a temperature drawn per step from [0.5, 1.2], 4 after
+    " Wait");
+  - GRPO with "Wait" answers (T4: 4 own, 4 after " Wait", reward 1 for a right final answer);
+  - SubTB on own answers.
+- Runs 0 and 1 of each, 300 steps of 8 training problems with 8 answers each, the same sequence of problems, and the
+  same misread-first errors at step 2.
+- The reward: log p(Z | X) + log p(Y | X Z) under the untuned Qwen3-1.7B, with 3 worked examples in its prompt, and
+  Y = " The answer is {right answer}.". Reward temperature 1.1 to 1.0 over 150 steps, at most 12 stopping points per
+  answer.
+- LoRA rank 64, alpha 64, dropout 0.1 on q, k, v and o; AdamW at 1e-4, weight decay 0.01, 20-step warm-up, clipping
+  at 1.0; answers of up to 320 tokens.
+- The tests and their files:
+  - the 60 GSM8K-SC problems with wrong and correct starts;
+  - 4 sampled answers per start;
+  - the answer readout;
+  - both doubt detectors;
+  - the location test of 20 problems;
+  - all 269 GSM8K-SC problems at the start and the end.
+
+## What changes, and why
+
+| | Left to right (`subtb`) | Non-autoregressive (`nar-fix`) | Reason |
+|---|---|---|---|
+| Model that writes | Qwen3-1.7B | SDAR-1.7B-Chat, Qwen3-1.7B-Base continued-pretrained for blocks of 4 | the PI's request: a regular LLM decoded non-autoregressively |
+| Reward and readout | the untuned model, adapter off | the frozen Qwen3-1.7B, the same untuned model | the GFlowNet aims at the same target in both studies |
+| Decoding in training | token by token | 2 positions per step, drawn at random among a block's masked ones | positions drawn at random give a backward policy to balance against; 2 per step halves the model calls and keeps the loss exact |
+| Stopping | an end token anywhere | a stop decision at each block start | an end token inside a block would leave tokens after it that the reward ignores |
+| Stopping points | line and sentence ends | block starts | the states a block-wise model passes through |
+| " Wait" | forced tokens after the prompt | forced tokens written first by the behaviour policy and scored under the model | the model has to learn to write them itself, as in the left-to-right runs |
+| Evaluation decoding | greedy | most confident positions first, most likely tokens, 2 per step | the non-autoregressive analogue of greedy, close to SDAR's own decoding |
+| Evaluations | every 25 steps, greedy-only every 5 up to step 50 | every 50 steps | each non-autoregressive evaluation costs more model calls |
+| Memory | | gradient checkpointing, replay 2 answers at a time | one replay sequence holds a copy of each block per step |
+| After a restart | an unfinished run starts again | an unfinished run resumes from its last saved step (every 25 steps) | long runs on a machine with a stop timer |
+
+## Launch on SageMaker AI
+
+The instance stops itself when the left-to-right queue ends and keeps its files.
+1. `aws login --region us-east-2 --profile algoverse`, if the session has expired.
+2. `bash scripts/sagemaker/launch.sh fetch` to download the left-to-right results.
+3. `bash scripts/sagemaker/launch.sh next scripts/sagemaker/queue-nar-fix-rehearsal.env` runs every condition for 2
+   steps with small tests (about 1.5 hours). `status` shows the step times. The rehearsal stops the instance itself.
+4. `bash scripts/sagemaker/launch.sh next scripts/sagemaker/queue-nar-fix.env` starts the full queue.
+
+`next` fills in the commit that origin/main holds, stores the current lifecycle script, uploads the settings and
+starts the instance. The lifecycle script starts the job because the settings carry a new `QUEUE_ID`. The left-to-right
+queue's done marker does not stop it.
+
+## Time and cost
+
+The rehearsal measures the step times. The estimates below come from the left-to-right rehearsal and a count of model calls, and the rehearsal replaces them.
+
+| | Estimate per run |
+|---|---|
+| SubTB with "Wait" | about 12.5 hours, evaluations included |
+| GRPO with "Wait" | about 9.5 hours |
+| SubTB on own answers | about 11 hours |
+
+Six runs come to about 66 hours, about $75 at $1.127 an hour. The run caps (14, 11 and 14 hours) and the
+80-hour machine timer bound one start at $90. On AWS's free plan the account closes when the credit runs out, so check
+the credit left before each start.

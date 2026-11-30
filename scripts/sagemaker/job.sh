@@ -9,7 +9,8 @@
 # Guards against billing an idle or stuck GPU: setup, tests and the smoke run get 90 minutes; the queue stops when no
 # file under outputs/ changes for 3 hours; every stop call repeats until AWS accepts it; and onstart.sh's timer stops
 # the instance after MAX_HOURS_TOTAL hours in any case. With MARK_DONE=1 a queue whose runs all saved an adapter
-# leaves ~/SageMaker/QUEUE_DONE, and later starts only serve files.
+# leaves ~/SageMaker/QUEUE_DONE holding its QUEUE_ID, and later starts with the same QUEUE_ID only serve files; a
+# settings file with a new QUEUE_ID starts the next queue on the same instance.
 set -o pipefail
 WORK=${JOB_WORK:-/home/ec2-user/SageMaker}          # JOB_WORK, JOB_META, CONDA_ACTIVATE: only for a local dry run
 # shellcheck disable=SC1091
@@ -51,7 +52,7 @@ finish() {    # $1: done, partial or failed, written to s3://$BUCKET/live/STATUS
         "$AWS" s3 sync "$REPO_DIR/bundles" "s3://$BUCKET/final/bundles" --region "$REGION" --only-show-errors || true
     fi
     echo "$1 $(date -u '+%F %T')" | "$AWS" s3 cp - "s3://$BUCKET/live/STATUS" --region "$REGION" --only-show-errors
-    if [ "$1" = done ] && [ "${MARK_DONE:-1}" = 1 ]; then touch "$WORK/QUEUE_DONE"; fi
+    if [ "$1" = done ] && [ "${MARK_DONE:-1}" = 1 ]; then printf '%s' "${QUEUE_ID:-}" > "$WORK/QUEUE_DONE"; fi
     "$AWS" s3 cp "$WORK/job.log" "s3://$BUCKET/live/job.log" --region "$REGION" --only-show-errors || true
     stop_instance
 }
@@ -91,7 +92,7 @@ log "code at $(git rev-parse HEAD)"
 SYNC_PID=$!
 
 export PYTHON="$PY" QUEUE_SET STEPS EVAL_EVERY PROMPTS K REWARD_SHOTS SEEDS EVAL_SAMPLES LOCATION_N GEN_BATCH \
-    MICRO_BATCH SUBTB_MAX_HOURS GRPO_MAX_HOURS EXTRA_ARGS RUN_PREFIX SMOKE
+    MICRO_BATCH SUBTB_MAX_HOURS GRPO_MAX_HOURS EXTRA_ARGS RUN_PREFIX SMOKE TPS EVAL_N MICRO_BATCH_NAR ARITH_MAX_HOURS
 mkdir -p outputs
 rm -f outputs/*queue.pid          # a pid file from an earlier start can name an unrelated process after a reboot
 if ! timeout 5400 bash scripts/a100_phase1.sh start; then

@@ -6,8 +6,9 @@
 # 1. Copies the control files (queue.env, job.sh) from s3://$BUCKET/control/ to ~/SageMaker/control/.
 # 2. Starts a stop timer: the instance stops itself MAX_HOURS_TOTAL hours after this start, whatever happens, so
 #    one start never bills more than MAX_HOURS_TOTAL hours of the instance.
-# 3. Unless ~/SageMaker/QUEUE_DONE exists, starts control/job.sh as ec2-user in the background. With the marker the
-#    instance only serves its files, and the timer is INSPECT_HOURS instead.
+# 3. Unless ~/SageMaker/QUEUE_DONE holds this settings file's QUEUE_ID (empty for the first queue), starts
+#    control/job.sh as ec2-user in the background. With a matching marker the instance only serves its files, and the
+#    timer is INSPECT_HOURS instead.
 set -euo pipefail
 BUCKET="__BUCKET__"
 REGION="__REGION__"
@@ -22,7 +23,8 @@ chown -R ec2-user:ec2-user "$WORK/control"
 source "$WORK/control/queue.env"
 
 HOURS="$MAX_HOURS_TOTAL"
-if [ -f "$WORK/QUEUE_DONE" ]; then HOURS="${INSPECT_HOURS:-2}"; fi
+DONE=""
+if [ -f "$WORK/QUEUE_DONE" ] && [ "$(cat "$WORK/QUEUE_DONE")" = "${QUEUE_ID:-}" ]; then DONE=1; HOURS="${INSPECT_HOURS:-2}"; fi
 SECS=$(python3 -c "import sys; print(int(float(sys.argv[1]) * 3600))" "$HOURS")
 echo "$(date -u '+%F %T') onstart: $NAME stops itself after $HOURS hours"
 AWS=$(command -v aws)
@@ -30,8 +32,8 @@ setsid nohup bash -c "sleep $SECS; echo \"\$(date -u '+%F %T') stop timer fired\
     until $AWS sagemaker stop-notebook-instance --notebook-instance-name $NAME --region $REGION; do sleep 60; done" \
     >> /var/log/stop-timer.log 2>&1 < /dev/null &
 
-if [ -f "$WORK/QUEUE_DONE" ]; then
-    echo "$(date -u '+%F %T') onstart: QUEUE_DONE exists; the job does not start again"
+if [ -n "$DONE" ]; then
+    echo "$(date -u '+%F %T') onstart: queue '${QUEUE_ID:-}' is done; the job does not start again"
     exit 0
 fi
 touch "$WORK/job.log" && chown ec2-user:ec2-user "$WORK/job.log"

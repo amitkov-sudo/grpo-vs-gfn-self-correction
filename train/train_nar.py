@@ -1,68 +1,101 @@
-"""Non-autoregressive arms: SDAR-1.7B-Chat on the integer arithmetic task of Hu et al. (ICLR 2024).
+"""Non-autoregressive arms: SDAR-1.7B-Chat, trained with the paper's GFlowNet or with GRPO, on two tasks.
 
-  --method subtb       N1  the paper's GFlowNet: modified sub-trajectory balance at block starts, likelihood reward,
-                           reward temperature 1.1 -> 0.5 over 150 steps, behaviour policy on-policy / replay buffer /
-                           tempered in [0.5, 2] (1 : 1 : 2), buffer of 50 per problem seeded with the worked problems
-  --method grpo        N2  GRPO on the same likelihood reward: group-normalised advantages, own samples, no KL term
-  --method grpo-check  N3  GRPO with 1 for a right final answer (a ceiling: it uses an answer check)
+  --task arith   the integer arithmetic of Hu et al. (ICLR 2024) without the calculator, scored by a frozen
+                 Qwen3-1.7B-Base with three worked examples (docs/arith-nar.md)
+  --task fix     the fix task of the left-to-right runs (QUEUE_SET=subtb): GSM8K starts with a planted error at
+                 step 2 and correct ones, " Wait" nudges, and the same evaluations, with the frozen Qwen3-1.7B (the
+                 untuned model of those runs) as the reward and the answer readout (docs/fix-nar.md)
 
-Settings default to the paper's Table E.2 and the released config: LoRA rank 64, scaling 16, dropout 0.1 on the
-attention projections, learning rate 1e-4 with a 20-step linear warm-up, 16 samples per problem, 32 problems per
-step, 1,000 steps, evaluation at temperature 0.1 with 10 samples. docs/arith-nar.md lists every departure.
+  --method subtb       the paper's modified sub-trajectory balance at block starts, likelihood reward
+  --method grpo        arith: GRPO on the same likelihood reward; fix: GRPO with 1 for a right final answer (T4 with
+                       --nudge 0.5)
+  --method grpo-check  arith only: GRPO with 1 for a right final answer, a ceiling
 
-python train/train_nar.py --smoke            CPU check with a tiny random SDAR, a tiny reward model and two steps
+python train/train_nar.py --smoke [--task fix]      CPU check with tiny random models and two steps
 """
 import argparse
+import importlib.util
 import json
-import math
-import os
 import random
 import subprocess
 import sys
 import time
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from selfcorrect import arith, losses, nar, sdar  # noqa: E402
+from selfcorrect import arith, data, losses, nar, scoring, sdar  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("trainer", ROOT / "train" / "train.py")
+T = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(T)
+
+TASK_DEFAULTS = {
+    "arith": dict(reward_model="Qwen/Qwen3-1.7B-Base", questions=32, k=16, max_new=48, max_new_eval=64, eval_every=50,
+                  eval_n=100, eval_samples=10, eval_temp=0.1, lora_alpha=16, reward_temp_end=0.5, pf_temp_high=2.0,
+                  micro_batch=16, subtb_max_states=0, grad_clip=0.0, weight_decay=0.0),
+    "fix": dict(reward_model="Qwen/Qwen3-1.7B", questions=8, k=8, max_new=320, max_new_eval=400, eval_every=25,
+                eval_n=60, eval_samples=4, eval_temp=1.0, lora_alpha=64, reward_temp_end=1.0, pf_temp_high=1.2,
+                micro_batch=2, subtb_max_states=12, grad_clip=1.0, weight_decay=0.01),
+}
 
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--task", choices=["arith", "fix"], default="arith")
     p.add_argument("--method", choices=["subtb", "grpo", "grpo-check"], default="subtb")
     p.add_argument("--policy", default=sdar.SDAR_REPO)
     p.add_argument("--policy-revision", default=sdar.SDAR_REVISION)
-    p.add_argument("--reward-model", default="Qwen/Qwen3-1.7B-Base")
+    p.add_argument("--reward-model", default=None)
     p.add_argument("--reward-shots", type=int, default=3)
-    p.add_argument("--steps", type=int, default=1000)
-    p.add_argument("--questions", type=int, default=32, help="problems per step (the paper's gradient accumulation)")
-    p.add_argument("--k", type=int, default=16, help="samples per problem (the paper's batch size)")
+    p.add_argument("--steps", type=int, default=None)
+    p.add_argument("--questions", "--prompts", dest="questions", type=int, default=None,
+                   help="problems (arith) or starts (fix) per step")
+    p.add_argument("--k", type=int, default=None, help="samples per problem or start")
+    p.add_argument("--nudge", type=float, default=0.0, help="fix: share of each group written after ' Wait'")
+    p.add_argument("--wrong-kind", choices=["random", "misread-first"], default="misread-first")
+    p.add_argument("--exclude-reward-demos", action="store_true")
+    p.add_argument("--answer-template", default=" The answer is {}.")
     p.add_argument("--lr", type=float, default=1e-4)
-    p.add_argument("--warmup", type=int, default=20)
-    p.add_argument("--grad-clip", type=float, default=0.0, help="0 turns clipping off, as in the official code")
+    p.add_argument("--warmup", "--warmup-steps", dest="warmup", type=int, default=20)
+    p.add_argument("--grad-clip", type=float, default=None, help="0 turns clipping off")
+    p.add_argument("--weight-decay", type=float, default=None)
     p.add_argument("--lora-rank", type=int, default=64)
-    p.add_argument("--lora-alpha", type=float, default=16)
+    p.add_argument("--lora-alpha", type=float, default=None)
     p.add_argument("--lora-dropout", type=float, default=0.1)
     p.add_argument("--reward-temp-start", type=float, default=1.1)
-    p.add_argument("--reward-temp-end", type=float, default=0.5)
+    p.add_argument("--reward-temp-end", type=float, default=None)
     p.add_argument("--reward-temp-horizon", type=int, default=150)
     p.add_argument("--pf-temp-low", type=float, default=0.5)
-    p.add_argument("--pf-temp-high", type=float, default=2.0)
-    p.add_argument("--buffer-size", type=int, default=50)
-    p.add_argument("--seed-rationales", type=int, default=50, help="worked problems placed in the replay buffer")
+    p.add_argument("--pf-temp-high", type=float, default=None)
+    p.add_argument("--buffer-size", type=int, default=50, help="arith: replay buffer per problem")
+    p.add_argument("--seed-rationales", type=int, default=50, help="arith: worked problems placed in the buffer")
     p.add_argument("--subtb-lambda", type=float, default=1.0)
-    p.add_argument("--max-new", type=int, default=48, help="training answer budget in tokens")
-    p.add_argument("--max-new-eval", type=int, default=64)
+    p.add_argument("--subtb-max-states", type=int, default=None, help="stopping points per answer, 0 for all")
+    p.add_argument("--max-new", type=int, default=None, help="training answer budget in tokens")
+    p.add_argument("--max-new-eval", type=int, default=None)
     p.add_argument("--min-new", type=int, default=0)
-    p.add_argument("--micro-batch", type=int, default=16, help="samples per replay forward pass")
-    p.add_argument("--eval-every", type=int, default=50, help="0 evaluates only before and after training")
-    p.add_argument("--eval-n", type=int, default=100, help="test problems per operand count")
-    p.add_argument("--eval-samples", type=int, default=10)
-    p.add_argument("--eval-temp", type=float, default=0.1)
+    p.add_argument("--tokens-per-step", type=int, default=1, help="positions filled per denoising step in training")
+    p.add_argument("--eval-tokens-per-step", type=int, default=None, help="default: --tokens-per-step")
+    p.add_argument("--micro-batch", type=int, default=None, help="samples per replay forward pass")
+    p.add_argument("--grad-checkpointing", action="store_true")
+    p.add_argument("--eval-every", type=int, default=None, help="0 evaluates only before and after training")
+    p.add_argument("--eval-n", type=int, default=None, help="arith: problems per operand count; fix: at most 60")
+    p.add_argument("--eval-samples", type=int, default=None)
+    p.add_argument("--eval-temp", type=float, default=None)
+    p.add_argument("--eval-dense-until", type=int, default=0, help="fix: greedy-only evaluations up to this step")
+    p.add_argument("--eval-dense-every", type=int, default=5)
+    p.add_argument("--location-n", type=int, default=0, help="fix: location test at the start and the end")
+    p.add_argument("--eval-all-sc", action="store_true", help="fix: the 269-problem test at the start and the end")
+    p.add_argument("--eval-all-sc-n", type=int, default=0)
+    p.add_argument("--save-checkpoints", action="store_true", help="the adapter at every regular evaluation")
+    p.add_argument("--save-every", type=int, default=25, help="state for --resume every this many steps, 0 never")
+    p.add_argument("--resume", action="store_true", help="continue from <out>/<run>/resume if it exists")
     p.add_argument("--max-hours", type=float, default=0.0, help="stop training in time to evaluate and save")
     p.add_argument("--dtype", choices=["auto", "float16", "bfloat16", "float32"], default="auto")
     p.add_argument("--seed", type=int, default=0)
@@ -71,16 +104,36 @@ def parse_args(argv=None):
     p.add_argument("--eval-only", action="store_true", help="evaluate the untuned policy and stop (the headroom check)")
     p.add_argument("--smoke", action="store_true")
     a = p.parse_args(argv)
+    if a.method == "grpo-check" and a.task != "arith":
+        p.error("--method grpo-check is for --task arith; on the fix task --method grpo already checks the answer")
+    if a.nudge and a.task != "fix":
+        p.error("--nudge needs --task fix")
+    for key, val in TASK_DEFAULTS[a.task].items():
+        if getattr(a, key) is None:
+            setattr(a, key, val)
+    if a.steps is None:
+        a.steps = 1000 if a.task == "arith" else 300
+    if a.eval_tokens_per_step is None:
+        a.eval_tokens_per_step = a.tokens_per_step
     if a.smoke:
-        a.steps, a.questions, a.k, a.eval_every, a.eval_n, a.eval_samples = 2, 2, 4, 0, 2, 2
+        a.steps, a.questions, a.k, a.eval_every, a.eval_samples = 2, 2, 4, 0, 2
         a.max_new, a.max_new_eval, a.lora_rank, a.lora_alpha, a.micro_batch = 12, 12, 4, 8, 4
-        a.seed_rationales = 5
-    a.run = a.run or f"nar-arith-{a.method}-s{a.seed}"
+        a.seed_rationales, a.eval_n, a.location_n = 5, 2, min(a.location_n, 2)
+        a.eval_all_sc_n = 2 if a.eval_all_sc else 0
+        a.save_every = 1
+    a.n_nudge = round(a.k * a.nudge)
+    if a.nudge and not 0 < a.n_nudge < a.k:
+        p.error(f"--nudge {a.nudge} with --k {a.k} leaves no own or no nudged answers")
+    if a.task == "fix" and a.questions % 2:
+        p.error("--prompts must be even for the fix task: half wrong starts, half correct ones")
+    a.run = a.run or f"nar-{a.task}-{a.method}-s{a.seed}"
     return a
 
 
 def reward_temp(a, step):
-    return a.reward_temp_start + (a.reward_temp_end - a.reward_temp_start) * min(1.0, step / a.reward_temp_horizon)
+    """Linear from --reward-temp-start at step 1 to --reward-temp-end after the horizon (train.py's schedule)."""
+    frac = min(1.0, max(0.0, (step - 1) / a.reward_temp_horizon)) if a.reward_temp_horizon > 0 else 1.0
+    return a.reward_temp_start + (a.reward_temp_end - a.reward_temp_start) * frac
 
 
 def git_commit():
@@ -92,140 +145,428 @@ def git_commit():
         return "unknown"
 
 
+def eos_of(tok):
+    ids = {tok.eos_token_id}
+    for name in ("<|im_end|>", "<|endoftext|>"):
+        i = tok.convert_tokens_to_ids(name)
+        if isinstance(i, int) and i >= 0 and i != tok.unk_token_id:
+            ids.add(i)
+    return sorted(i for i in ids if i is not None)
+
+
 def build(a):
-    """Policy (SDAR with LoRA), tokenizer, frozen reward model and device."""
+    """Policy (SDAR with LoRA), its tokenizer, the frozen reward model and its tokenizer, and the device."""
     import peft
     if a.smoke:
         from transformers import Qwen3Config, Qwen3ForCausalLM
         root = Path(a.out) / "standin"
-        sd = sdar.tiny_sdar(root)
-        tok = arith.CharTokenizer()
+        if a.task == "arith":
+            sd = sdar.tiny_sdar(root)
+            stok = rtok = arith.CharTokenizer()
+            vocab = 48
+        else:
+            from transformers import AutoTokenizer
+            stok = AutoTokenizer.from_pretrained(sdar.SDAR_REPO, revision=sdar.SDAR_REVISION, trust_remote_code=True)
+            rtok = stok
+            vocab = len(stok)
+            sd = sdar.tiny_sdar(root, vocab_size=vocab, mask_id=stok.convert_tokens_to_ids(stok.mask_token),
+                                eos_ids=tuple(eos_of(stok)))
+            sd.tok = stok
         torch.manual_seed(1)
-        rcfg = Qwen3Config(vocab_size=48, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
-                           num_attention_heads=4, num_key_value_heads=2, head_dim=8, max_position_embeddings=1024)
-        rm = Qwen3ForCausalLM(rcfg).eval()
+        rm = Qwen3ForCausalLM(Qwen3Config(vocab_size=vocab, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+                                          num_attention_heads=4, num_key_value_heads=2, head_dim=8,
+                                          max_position_embeddings=4096)).eval()
         dev = torch.device("cpu")
     else:
-        from transformers import AutoModelForCausalLM
+        from transformers import AutoModelForCausalLM, AutoTokenizer
         dtype = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}.get(a.dtype)
         sd = sdar.load_sdar(a.policy, a.policy_revision, dtype=dtype)
-        tok = sd.tok
+        stok = sd.tok
         dev = next(sd.model.parameters()).device
+        rtok = AutoTokenizer.from_pretrained(a.reward_model)
         rm = AutoModelForCausalLM.from_pretrained(a.reward_model, torch_dtype=next(sd.model.parameters()).dtype,
                                                   device_map={"": dev}).eval()
+        probe = "Natalia sold 48/2 = 24 clips in May. Wait, 3 + 4 = 7."
+        if stok(probe, add_special_tokens=False)["input_ids"] != rtok(probe, add_special_tokens=False)["input_ids"]:
+            raise RuntimeError("SDAR's tokenizer and the reward model's tokenizer disagree on ordinary text")
+    if getattr(rtok, "pad_token_id", 0) is None:
+        rtok.pad_token = rtok.eos_token
     for p_ in rm.parameters():
         p_.requires_grad_(False)
+    if a.grad_checkpointing:
+        sd.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model = peft.get_peft_model(sd.model, peft.LoraConfig(r=a.lora_rank, lora_alpha=a.lora_alpha,
                                                           lora_dropout=a.lora_dropout, bias="none",
                                                           target_modules=["q_proj", "k_proj", "v_proj", "o_proj"]))
-    policy = sdar.SDAR(model, tok, sd.mask_id, sd.eos_ids, sd.block)
-    return policy, tok, rm, dev
+    policy = sdar.SDAR(model, stok, sd.mask_id, sd.eos_ids, sd.block)
+    return policy, stok, rm, rtok, dev
 
 
+# ------------------------------------------------------------------------------------------ arithmetic
 class Arith:
-    """Everything the trainer needs about the task: data, prompts, allowed tokens, reward and scoring."""
-
-    def __init__(self, a, policy, tok, rm):
-        self.a, self.tok = a, tok
+    def __init__(self, a, policy, stok, rm, rtok):
+        self.a, self.policy, self.tok = a, policy, stok
         d = arith.load()
         if a.smoke:
             d["hw"], d["tests"] = d["hw"][:6], {k: v[:a.eval_n] for k, v in d["tests"].items()}
         self.train, self.hw, self.tests = d["train"], d["hw"], d["tests"]
         self.pool = self.train + self.hw
-        self.allowed = arith.allowed_token_ids(tok)
-        self.pad_id = arith.encode(tok, " ")[0]
-        self.reward = arith.LikelihoodReward(rm, tok, arith.reward_prompt(self.train, a.reward_shots), self.allowed,
+        self.allowed = arith.allowed_token_ids(stok)
+        self.pad_id = arith.encode(stok, " ")[0]
+        self.reward = arith.LikelihoodReward(rm, stok, arith.reward_prompt(self.train, a.reward_shots), self.allowed,
                                              policy.eos_ids)
+        self.buffer = arith.ReplayBuffer(a.buffer_size)
+        if a.method == "subtb":
+            for x in self.train[:a.seed_rationales]:
+                ids = arith.encode(stok, x["rationale"])
+                lr = self.reward.log_rewards(x["query"], x["sol"], [ids], [[len(ids)]])[0][0]
+                self.buffer.add(x["id"], ids, lr)
 
     def prompt(self, item):
         return arith.encode(self.tok, item["query"] + " ")
 
-    def text(self, ids):
-        return self.tok.decode(ids, skip_special_tokens=True)
-
     def answer(self, item, ids):
-        return arith.parse_answer(self.text(ids), item["query"])
+        return arith.parse_answer(self.tok.decode(ids, skip_special_tokens=True), item["query"])
 
-    def correct(self, item, ids):
-        return self.answer(item, ids) == item["num"]
+    def items(self, rng, n):
+        return [arith.pick(self.pool, rng) for _ in range(n)]
+
+    def batch(self, item, rng):
+        a, prompt = self.a, self.prompt(item)
+        if a.method != "subtb":
+            return nar.sample(self.policy, prompt, a.k, a.max_new, temperature=1.0, allowed_ids=self.allowed,
+                              min_new=a.min_new, tokens_per_step=a.tokens_per_step), "on-policy", 1.0
+        choice = rng.randrange(4)            # the paper's behaviour policy: on-policy 1, buffer 1, tempered 2 (of 4)
+        if choice == 1:
+            stored = self.buffer.sample(item["id"], a.k, rng)
+            if stored is not None:
+                g = torch.Generator().manual_seed(rng.randrange(2 ** 31))
+                return nar.concat([nar.from_text(self.policy, prompt, s_, pad_id=self.pad_id, generator=g,
+                                                 tokens_per_step=a.tokens_per_step) for s_ in stored]), "buffer", 1.0
+            choice = 2
+        temp = 1.0 if choice == 0 else rng.uniform(a.pf_temp_low, a.pf_temp_high)
+        return nar.sample(self.policy, prompt, a.k, a.max_new, temperature=temp, allowed_ids=self.allowed,
+                          min_new=a.min_new, tokens_per_step=a.tokens_per_step), \
+            ("on-policy" if choice == 0 else "tempered"), temp
+
+    def rewards(self, item, batch, answers, points):
+        lens = [[min(nar.prefix_len(batch, j), len(ans)) for j in pts] for ans, pts in zip(answers, points)]
+        return self.reward.log_rewards(item["query"], item["sol"], answers, lens)
+
+    def step_stats(self, item, batch, answers, kind):
+        right = [self.answer(item, x) == item["num"] for x in answers]
+        return {"right": sum(right) / len(right), "kind": kind}, right
+
+    def after_step(self, item, kind, answers, final):
+        if self.a.method == "subtb" and kind != "buffer":
+            for ids, lr in zip(answers, final):
+                self.buffer.add(item["id"], ids, lr)
+
+    @torch.no_grad()
+    def evaluate(self, step, out_dir, final=False, light=False, n=None):
+        a = self.a
+        self.policy.model.eval()
+        out = {"step": step}
+        rows = []
+        for k, items in self.tests.items():
+            items = items[:n or a.eval_n]
+            mean_acc, vote_acc, lengths = 0.0, 0, 0.0
+            for item in items:
+                b = nar.sample(self.policy, self.prompt(item), a.eval_samples, a.max_new_eval, temperature=a.eval_temp,
+                               allowed_ids=self.allowed, min_new=a.min_new, tokens_per_step=a.eval_tokens_per_step)
+                ids = [b.answer_ids(i) for i in range(a.eval_samples)]
+                parsed = [self.answer(item, x) for x in ids]
+                mean_acc += sum(p_ == item["num"] for p_ in parsed) / len(parsed)
+                vote_acc += Counter(parsed).most_common(1)[0][0] == item["num"]
+                lengths += sum(map(len, ids)) / len(ids)
+                rows.append({"id": item["id"], "operands": k, "num": item["num"], "parsed": parsed,
+                             "texts": [self.tok.decode(x, skip_special_tokens=True) for x in ids]})
+            m = max(1, len(items))
+            out[str(k)] = {"n": len(items), "acc": round(mean_acc / m, 4), "vote": round(vote_acc / m, 4),
+                           "length": round(lengths / m, 1)}
+        T.write_rows(str(Path(out_dir) / f"eval_step{step}.jsonl"), rows)
+        return out          # only "step" and the operand counts: the Kaggle notebook reads every other key as a count
+
+    def state(self):
+        return {"buffer": {k: [(float(r[0]), list(r[1])) for r in v] for k, v in self.buffer.items.items()}}
+
+    def load_state(self, st):
+        self.buffer.items = {k: [(float(r[0]), tuple(r[1])) for r in v] for k, v in st.get("buffer", {}).items()}
 
 
-def log_rewards(task, item, batch):
-    """{j: untempered log R} at every stopping point of every sample, and the final log R of each sample."""
+# ------------------------------------------------------------------------------------------ fix task
+class Fix:
+    """The fix task of train/train.py, with SDAR writing the continuation and the frozen Qwen3-1.7B scoring it."""
+
+    def __init__(self, a, policy, stok, rm, rtok):
+        self.a, self.policy, self.tok, self.rm, self.rtok = a, policy, stok, rm, rtok
+        self.dev = next(rm.parameters()).device
+        self.ta = SimpleNamespace(task="fix", steps=a.steps, prompts=a.questions, seed=a.seed, wrong_kind=a.wrong_kind,
+                                  exclude_reward_demos=a.exclude_reward_demos, reward_shots=a.reward_shots,
+                                  answer_template=a.answer_template, eval_n=a.eval_n, smoke=a.smoke,
+                                  eval_all_sc_n=a.eval_all_sc_n, gen_batch=16, temperature=1.0)
+        self.starts = T.Starts(self.ta)
+        self.r_eos = eos_of(rtok)
+        self.reward = arith.LikelihoodReward(rm, rtok, "", None, self.r_eos, micro_batch=8)
+        self.pf_temp = None
+        self.nudged = []
+
+    def items(self, rng, n):
+        self.pf_temp = rng.uniform(self.a.pf_temp_low, self.a.pf_temp_high)   # one tempered temperature per step
+        return self.starts.next(n)
+
+    def prompt(self, item):
+        return T.encode(self.tok, T.prompt_text(self.tok, item["question"], item["start"]))
+
+    def batch(self, item, rng):
+        """k answers: own ones (subtb: half at temperature 1, half tempered) and a.n_nudge after ' Wait'."""
+        a = self.a
+        text = T.prompt_text(self.tok, item["question"], item["start"])
+        base = T.encode(self.tok, text)
+        groups = []
+        n_own = a.k - a.n_nudge
+        if a.method == "subtb":
+            n_t1 = n_own // 2 + n_own % 2
+            groups += [(n_t1, 1.0, None), (n_own - n_t1, self.pf_temp, None)]
+        else:
+            groups.append((n_own, 1.0, None))
+        if a.n_nudge:
+            nudged = T.encode(self.tok, text + data.NUDGE)
+            if nudged[:len(base)] != base:
+                raise ValueError("the nudge changes the tokens before it")
+            forced = {off: t for off, t in enumerate(nudged[len(base):])}
+            groups.append((a.n_nudge, 1.0, forced))
+        parts = [nar.sample(self.policy, base, m, a.max_new, temperature=temp, min_new=a.min_new,
+                            forced=[forced] * m if forced else None, tokens_per_step=a.tokens_per_step)
+                 for m, temp, forced in groups if m]
+        self.nudged = [False] * n_own + [True] * a.n_nudge
+        return nar.concat(parts), "mixed", self.pf_temp
+
+    def rewards(self, item, batch, answers, points):
+        base = T.reward_prompt(self.rtok, self.ta, item)
+        y = T.encode(self.rtok, self.a.answer_template.format(T.fmt_number(item["gold"])))
+        lens = [[min(nar.prefix_len(batch, j), len(ans)) for j in pts] for ans, pts in zip(answers, points)]
+        return self.reward.log_rewards_ids(base, y, answers, lens)
+
+    def text(self, ids):
+        return self.tok.decode([t for t in ids if t not in self.policy.eos_ids], skip_special_tokens=True)
+
+    def step_stats(self, item, batch, answers, kind):
+        texts = [self.text(x) for x in answers]
+        right = [scoring.reward(t, item["gold"]) for t in texts]
+        s = {"kind": item["kind"], "right": sum(right) / len(right),
+             "rows": [(item["kind"], nd, r) for nd, r in zip(self.nudged, right)]}
+        own = [t for t, nd in zip(texts, self.nudged) if not nd]
+        if item["kind"] == "clean":
+            s["doubt_clean"] = (sum(scoring.opens_with_doubt(t) for t in own), len(own))
+        else:
+            s["approve_wrong"] = (sum(scoring.opens_with_approval(t) for t in own), len(own))
+        return s, right
+
+    def after_step(self, item, kind, answers, final):
+        pass
+
+    # ---- evaluation, with the keys and files of train/train.py
+    def gen(self, prompts, n, temperature, max_new):
+        out = []
+        for p_ in prompts:
+            b = nar.sample(self.policy, p_, n, max_new, temperature=temperature, min_new=self.a.min_new,
+                           tokens_per_step=self.a.eval_tokens_per_step)
+            out.append([b.answer_ids(i) for i in range(n)])
+        return out
+
+    def readout(self, items, gens):
+        lead = T.encode(self.rtok, self.a.answer_template.split("{}")[0].rstrip())
+        seqs = [T.encode(self.rtok, T.prompt_text(self.rtok, it["question"], it["start"]))
+                + [t for t in g if t not in self.policy.eos_ids] + lead for it, g in zip(items, gens)]
+        outs = T.generate(self.rm, self.rtok, seqs, T.READOUT_TOKENS, self.ta, self.r_eos, self.dev, greedy=True)
+        return [scoring.first_number(self.rtok.decode(o, skip_special_tokens=True)) for o in outs]
+
+    def greedy_rows(self, items):
+        gens = [g[0] for g in self.gen([self.prompt(it) for it in items], 1, 0, self.a.max_new_eval)]
+        reads = self.readout(items, gens)
+        rows = []
+        for it, g, rd in zip(items, gens, reads):
+            text = self.text(g)
+            rows.append({"id": it["id"], "kind": it["kind"], "gold": it["gold"], "pred": scoring.predicted_answer(text),
+                         "correct": scoring.is_correct(text, it["gold"]), "doubt": scoring.opens_with_doubt(text),
+                         "doubt_broad": scoring.opens_with_doubt_broad(text), "readout_pred": rd,
+                         "readout_correct": rd is not None and abs(rd - it["gold"]) < 1e-6,
+                         "text": text, **({"line": it["line"]} if "line" in it else {})})
+        return rows
+
+    def sample_rows(self, items, seed):
+        devices = [self.dev] if self.dev.type == "cuda" else []
+        with torch.random.fork_rng(devices=devices):
+            torch.manual_seed(seed)
+            gens = self.gen([self.prompt(it) for it in items], self.a.eval_samples, self.a.eval_temp,
+                            self.a.max_new_eval)
+        rows = []
+        for it, gs in zip(items, gens):
+            for g in gs:
+                text = self.text(g)
+                rows.append({"id": it["id"], "kind": it["kind"], "gold": it["gold"],
+                             "pred": scoring.predicted_answer(text), "correct": scoring.is_correct(text, it["gold"]),
+                             "doubt": scoring.opens_with_doubt(text), "doubt_broad": scoring.opens_with_doubt_broad(text),
+                             "text": text, **({"line": it["line"]} if "line" in it else {})})
+        return rows
+
+    def location(self, step, out_dir):
+        a = self.a
+        sc_test, _ = data.sc_split()
+        problems = data.location_items(data.load_gsm8k("test"), a.location_n, T.LOCATION_LINES,
+                                       exclude_questions=[t["question"] for t in sc_test])
+        items = [{"id": p_["id"], "line": L, "kind": kind, "gold": p_["gold"], "question": p_["question"],
+                  "start": p_["by_line"][L][kind]} for p_ in problems for L in T.LOCATION_LINES
+                 for kind in ("wrong", "clean")]
+        rows = self.greedy_rows(items)
+        sampled = []
+        if a.eval_samples:
+            sampled = self.sample_rows([it for it in items if it["kind"] == "wrong"], 2_000_003 * (a.seed + 1) + step)
+        T.write_rows(str(Path(out_dir) / f"eval_step{step}_location.jsonl"),
+                     rows + [{**r, "sampled": True} for r in sampled])
+        out = {"location_problems": len(problems)}
+        for L in T.LOCATION_LINES:
+            wr = [r for r in rows if r["line"] == L and r["kind"] == "wrong"]
+            cl = [r for r in rows if r["line"] == L and r["kind"] == "clean"]
+            if not wr:
+                continue
+            out[f"loc{L}_fix_count"] = f"{sum(r['correct'] for r in wr)}/{len(wr)}"
+            out[f"loc{L}_fix_rate"] = sum(r["correct"] for r in wr) / len(wr)
+            out[f"loc{L}_false_alarms"] = f"{sum(r['doubt'] for r in cl)}/{len(cl)}"
+            sl = [r for r in sampled if r["line"] == L]
+            if sl:
+                s_ = T.sampled_summary(sl, a.eval_samples)
+                out[f"loc{L}_fix_pass_at_{a.eval_samples}"] = s_[f"fix_pass_at_{a.eval_samples}"]
+                out[f"loc{L}_fix_vote_at_{a.eval_samples}"] = s_[f"fix_vote_at_{a.eval_samples}"]
+        return out
+
+    @torch.no_grad()
+    def evaluate(self, step, out_dir, final=False, light=False, n=None):
+        a = self.a
+        self.policy.model.eval()
+        t0 = time.time()
+        items = T.eval_items(self.ta)
+        rows = self.greedy_rows(items)
+        T.write_rows(str(Path(out_dir) / f"eval_step{step}.jsonl"), rows)
+        summary = {"step": step, **T.greedy_summary(rows)}
+        if light and not final:
+            summary["light"] = True
+            summary["t_eval"] = round(time.time() - t0, 1)
+            return summary
+        if a.eval_samples:
+            srows = self.sample_rows(items, 1_000_003 * (a.seed + 1) + step)
+            T.write_rows(str(Path(out_dir) / f"eval_step{step}_samples.jsonl"), srows)
+            summary.update(T.sampled_summary(srows, a.eval_samples))
+        if a.location_n and (step == 0 or final):
+            summary.update(self.location(step, out_dir))
+        if a.eval_all_sc and (step == 0 or final):
+            extra = T.rest_sc_items(self.ta)
+            extra_rows = self.greedy_rows(extra)
+            T.write_rows(str(Path(out_dir) / f"eval_step{step}_sc_rest.jsonl"), extra_rows)
+            summary.update(T.greedy_summary(rows + extra_rows, suffix="_all"))
+            summary["sc_problems_all"] = len({r["id"] for r in rows + extra_rows})
+        summary["t_eval"] = round(time.time() - t0, 1)
+        return summary
+
+    def state(self):
+        return {"starts_i": self.starts.i}
+
+    def load_state(self, st):
+        self.starts.i = int(st.get("starts_i", 0))
+
+
+# ------------------------------------------------------------------------------------------ training
+def question_step(a, task, item, rng, step, scaler):
+    """Loss for one problem or start, already backpropagated; returns its statistics."""
+    policy = task.policy
+    batch, kind, temp = task.batch(item, rng)
     answers = [batch.answer_ids(i) for i in range(batch.x.shape[0])]
-    pts = [nar.stop_points(batch, i) for i in range(len(answers))]
-    lens = [[min(nar.prefix_len(batch, j), len(answers[i])) for j in pts[i]] for i in range(len(answers))]
-    vals = task.reward.log_rewards(item["query"], item["sol"], answers, lens)
-    out = [dict(zip(p, v)) for p, v in zip(pts, vals)]
-    final = [v[-1] for v in vals]
-    return out, final, answers
-
-
-def gfn_batch(a, task, policy, item, buffer, rng):
-    """The paper's behaviour policy: 1/4 on-policy, 1/4 replay buffer (tempered if empty), 1/2 tempered."""
-    prompt = task.prompt(item)
-    choice = rng.randrange(4)
-    if choice == 1:
-        stored = buffer.sample(item["id"], a.k, rng)
-        if stored is not None:
-            g = torch.Generator().manual_seed(rng.randrange(2 ** 31))
-            return nar.concat([nar.from_text(policy, prompt, s, pad_id=task.pad_id, generator=g) for s in stored]), \
-                "buffer", 1.0
-        choice = 2
-    temp = 1.0 if choice == 0 else rng.uniform(a.pf_temp_low, a.pf_temp_high)
-    b = nar.sample(policy, prompt, a.k, a.max_new, temperature=temp, allowed_ids=task.allowed, min_new=a.min_new)
-    return b, ("on-policy" if choice == 0 else "tempered"), temp
-
-
-def question_step(a, task, policy, item, buffer, rng, step, scaler=None):
-    """Loss for one problem, already backpropagated (through scaler when fp16); returns its statistics."""
-    stats = {}
-    if a.method == "subtb":
-        batch, kind, temp = gfn_batch(a, task, policy, item, buffer, rng)
-    else:
-        batch, kind, temp = nar.sample(policy, task.prompt(item), a.k, a.max_new, temperature=1.0,
-                                       allowed_ids=task.allowed, min_new=a.min_new), "on-policy", 1.0
-    log_r, final, answers = log_rewards(task, item, batch)
-    right = [task.correct(item, ids) for ids in answers]
+    points = [nar.stop_points(batch, i, a.subtb_max_states or None) for i in range(len(answers))]
+    stats, right = task.step_stats(item, batch, answers, kind)
+    need_r = a.method == "subtb" or (a.task == "arith" and a.method == "grpo")
+    log_r, final = None, None
+    if need_r:
+        if a.method != "subtb":
+            points = [[p_[-1]] for p_ in points]
+        vals = task.rewards(item, batch, answers, points)
+        log_r = [dict(zip(p_, v)) for p_, v in zip(points, vals)]
+        final = [v[-1] for v in vals]
+        stats["log_r"] = sum(final) / len(final)
     policy.model.train()
-    tok_lp, q_lp, c_lp = nar.replay(policy, batch, allowed_ids=task.allowed, with_grad=True, micro_batch=a.micro_batch)
+    tok_lp, q_lp, c_lp = nar.replay(policy, batch, allowed_ids=getattr(task, "allowed", None), with_grad=True,
+                                    micro_batch=a.micro_batch)
     if a.method == "subtb":
         tr = reward_temp(a, step)
-        log_f, seg, n_states = nar.subtb_inputs(batch, tok_lp, q_lp, c_lp, log_r, tr)
+        log_f, seg, n_states = nar.subtb_inputs(batch, tok_lp, q_lp, c_lp, log_r, tr, a.subtb_max_states or None)
         wsum = losses.subtb_weight_sum(n_states, a.subtb_lambda)
         loss = losses.subtb_loss(log_f, seg, n_states, wsum, a.subtb_lambda) if wsum else tok_lp.sum() * 0.0
-        if kind != "buffer":
-            for ids, lr in zip(answers, final):
-                buffer.add(item["id"], ids, lr)
         stats["reward_temp"] = tr
     else:
-        r = torch.tensor([float(x) for x in (right if a.method == "grpo-check" else final)], device=tok_lp.device)
-        loss = losses.pg_loss(nar.seq_logp(batch, tok_lp, q_lp, c_lp), r, a.k, normalize_std=True)
+        r = right if (a.task == "fix" or a.method == "grpo-check") else final
+        r = torch.tensor([float(x) for x in r], device=tok_lp.device)
+        loss = losses.pg_loss(nar.seq_logp(batch, tok_lp, q_lp, c_lp), r, batch.x.shape[0], normalize_std=True)
     (scaler.scale(loss) if scaler is not None else loss).backward()
-    stats.update(loss=float(loss.detach()), kind=kind, temp=temp, right=sum(right) / len(right),
-                 log_r=sum(final) / len(final), length=sum(map(len, answers)) / len(answers),
+    task.after_step(item, kind, answers, final)
+    stats.update(loss=float(loss.detach()), temp=temp, length=sum(map(len, answers)) / len(answers),
                  terminated=float(batch.terminated.float().mean()))
     return stats
 
 
-@torch.no_grad()
-def evaluate(a, task, policy, n=None):
-    policy.model.eval()
-    out = {}
-    for k, items in task.tests.items():
-        items = items[:n or a.eval_n]
-        mean_acc, vote_acc, lengths = 0.0, 0, 0.0
-        for item in items:
-            b = nar.sample(policy, task.prompt(item), a.eval_samples, a.max_new_eval, temperature=a.eval_temp,
-                           allowed_ids=task.allowed, min_new=a.min_new)
-            ids = [b.answer_ids(i) for i in range(a.eval_samples)]
-            parsed = [task.answer(item, x) for x in ids]
-            mean_acc += sum(p == item["num"] for p in parsed) / len(parsed)
-            vote_acc += Counter(parsed).most_common(1)[0][0] == item["num"]
-            lengths += sum(map(len, ids)) / len(ids)
-        out[str(k)] = {"n": len(items), "acc": round(mean_acc / max(1, len(items)), 4),
-                       "vote": round(vote_acc / max(1, len(items)), 4), "length": round(lengths / max(1, len(items)), 1)}
-    return out
+def summarize(a, rows):
+    def mean(key):
+        vals = [r[key] for r in rows if key in r]
+        return sum(vals) / len(vals) if vals else None
+
+    rec = {"loss": mean("loss"), "right": mean("right"), "answer_tokens": mean("length"),
+           "terminated": mean("terminated")}
+    if any("log_r" in r for r in rows):
+        rec["log_r"] = mean("log_r")
+    if a.task == "arith":
+        rec["kinds"] = dict(Counter(r["kind"] for r in rows))
+    else:
+        cells = {}
+        for r in rows:
+            for kind, nd, val in r["rows"]:
+                cells.setdefault(f"reward_{kind}{'_nudged' if nd else ''}", []).append(val)
+        rec.update({k: sum(v) / len(v) for k, v in cells.items()})
+        for key in ("doubt_clean", "approve_wrong"):
+            pairs = [r[key] for r in rows if key in r]
+            if pairs and sum(n for _, n in pairs):
+                rec[key] = sum(k for k, _ in pairs) / sum(n for _, n in pairs)
+        rec["pf_temp"] = rows[0]["temp"] if a.method == "subtb" else None
+    if "reward_temp" in rows[0]:
+        rec["reward_temp"] = rows[0]["reward_temp"]
+    return rec
+
+
+def save_state(out, step, task, policy, opt, scaler, rng, step_times):
+    d = Path(out) / "resume"
+    d.mkdir(parents=True, exist_ok=True)
+    policy.model.save_pretrained(d / "adapter")
+    torch.save({"step": step, "opt": opt.state_dict(), "scaler": scaler.state_dict() if scaler else None,
+                "rng": rng.getstate(), "torch_rng": torch.get_rng_state(),
+                "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                "task": task.state(), "step_times": step_times}, d / "state.pt")
+
+
+def load_state(out, task, policy, opt, scaler, rng):
+    from peft import set_peft_model_state_dict
+    from safetensors.torch import load_file
+    d = Path(out) / "resume"
+    if not (d / "state.pt").exists():
+        return 0, []
+    st = torch.load(d / "state.pt", weights_only=False)
+    set_peft_model_state_dict(policy.model, load_file(str(d / "adapter" / "adapter_model.safetensors")))
+    opt.load_state_dict(st["opt"])
+    if scaler is not None and st.get("scaler"):
+        scaler.load_state_dict(st["scaler"])
+    rng.setstate(st["rng"])
+    torch.set_rng_state(st["torch_rng"])
+    if st.get("cuda_rng") and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(st["cuda_rng"])
+    task.load_state(st["task"])
+    return int(st["step"]), list(st.get("step_times", []))
 
 
 def main(argv=None):
@@ -235,20 +576,19 @@ def main(argv=None):
     out = Path(a.out) / a.run
     out.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    policy, tok, rm, dev = build(a)
-    task = Arith(a, policy, tok, rm)
+    policy, stok, rm, rtok, dev = build(a)
+    task = (Arith if a.task == "arith" else Fix)(a, policy, stok, rm, rtok)
     rng = random.Random(a.seed)
-    buffer = arith.ReplayBuffer(a.buffer_size)
-    if a.method == "subtb":
-        for x in task.train[:a.seed_rationales]:
-            ids = arith.encode(tok, x["rationale"])
-            lr = task.reward.log_rewards(x["query"], x["sol"], [ids], [[len(ids)]])[0][0]
-            buffer.add(x["id"], ids, lr)
     params = [p_ for p_ in policy.model.parameters() if p_.requires_grad]
-    opt = torch.optim.AdamW(params, lr=a.lr)
-    cfg = {**vars(a), "git_commit": git_commit(), "n_test": {k: len(v) for k, v in task.tests.items()},
-           "n_allowed_tokens": len(task.allowed), "device": str(dev)}
-    (out / "config.json").write_text(json.dumps(cfg, indent=1))
+    opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=a.weight_decay)
+    fp16 = any(p_.dtype == torch.float16 for p_ in policy.model.parameters())
+    scaler = torch.amp.GradScaler("cuda") if fp16 and dev.type == "cuda" else None
+    start_step, step_times = load_state(out, task, policy, opt, scaler, rng) if a.resume else (0, [])
+    cfg = {**vars(a), "git_commit": git_commit(), "device": str(dev), "resumed_from": start_step}
+    if a.task == "arith":
+        cfg.update(n_test={k: len(v) for k, v in task.tests.items()}, n_allowed_tokens=len(task.allowed))
+    name = "config.json" if not start_step else f"config-resume{start_step}.json"
+    (out / name).write_text(json.dumps(cfg, indent=1))
     log = open(out / "log.jsonl", "a")
 
     def write(rec):
@@ -256,26 +596,26 @@ def main(argv=None):
         log.flush()
         print(json.dumps(rec), flush=True)
 
-    write({"eval": {"step": 0, **evaluate(a, task, policy)}, "t": round(time.time() - t0, 1)})
+    if start_step == 0:
+        write({"eval": task.evaluate(0, out), "t": round(time.time() - t0, 1)})
     if a.eval_only:
         log.close()
         return out
-    fp16 = next(policy.model.parameters()).dtype == torch.float16 or any(
-        p_.dtype == torch.float16 for p_ in policy.model.parameters())
-    scaler = torch.amp.GradScaler("cuda") if fp16 and dev.type == "cuda" else None
-    step_times = []
-    for step in range(1, a.steps + 1):
+    step = start_step
+    for step in range(start_step + 1, a.steps + 1):
         ts = time.time()
         if a.max_hours and step_times:
             need = (sum(step_times) / len(step_times)) * 1.5 + 1800
             if time.time() - t0 + need > a.max_hours * 3600:
                 write({"stopped_early": step - 1, "t": round(time.time() - t0, 1)})
+                step -= 1
                 break
         for g in opt.param_groups:
             g["lr"] = min(step / a.warmup, 1.0) * a.lr if a.warmup else a.lr
         opt.zero_grad(set_to_none=True)
-        rows = [question_step(a, task, policy, arith.pick(task.pool, rng), buffer, rng, step, scaler)
-                for _ in range(a.questions)]
+        if dev.type == "cuda":
+            torch.cuda.reset_peak_memory_stats()
+        rows = [question_step(a, task, item, rng, step, scaler) for item in task.items(rng, a.questions)]
         if scaler is not None:
             scaler.unscale_(opt)
         gnorm = float(torch.nn.utils.clip_grad_norm_(params, a.grad_clip if a.grad_clip > 0 else float("inf")))
@@ -285,18 +625,19 @@ def main(argv=None):
         else:
             opt.step()
         step_times.append(time.time() - ts)
-        mean = lambda key: sum(r[key] for r in rows) / len(rows)  # noqa: E731
-        rec = {"step": step, "loss": mean("loss"), "grad_norm": gnorm, "right": mean("right"), "log_r": mean("log_r"),
-               "length": mean("length"), "terminated": mean("terminated"), "buffer": len(buffer),
-               "kinds": dict(Counter(r["kind"] for r in rows)), "t_step": round(step_times[-1], 1)}
-        if a.method == "subtb":
-            rec["reward_temp"] = rows[0]["reward_temp"]
+        rec = {"step": step, **summarize(a, rows), "grad_norm": gnorm, "t_step": round(step_times[-1], 1)}
+        if dev.type == "cuda":
+            rec["gpu_peak_gb"] = round(torch.cuda.max_memory_allocated() / 2 ** 30, 2)
         write(rec)
-        if a.eval_every and step % a.eval_every == 0 and step < a.steps:
-            write({"eval": {"step": step, **evaluate(a, task, policy)}, "t": round(time.time() - t0, 1)})
-            policy.model.save_pretrained(out / f"checkpoint-step{step}")
-    final_step = step_times and len(step_times) or 0
-    write({"eval": {"step": final_step, **evaluate(a, task, policy)}, "final": True, "t": round(time.time() - t0, 1)})
+        dense = a.eval_dense_until and step <= a.eval_dense_until and step % a.eval_dense_every == 0
+        regular = a.eval_every and step % a.eval_every == 0
+        if (dense or regular) and step < a.steps:
+            write({"eval": task.evaluate(step, out, light=not regular), "t": round(time.time() - t0, 1)})
+            if a.save_checkpoints and regular:
+                policy.model.save_pretrained(out / f"checkpoint-step{step}")
+        if a.save_every and step % a.save_every == 0 and step < a.steps:
+            save_state(out, step, task, policy, opt, scaler, rng, step_times)
+    write({"eval": task.evaluate(step, out, final=True), "final": True, "t": round(time.time() - t0, 1)})
     policy.model.save_pretrained(out / "adapter")
     log.close()
     print(f"done: {out}")

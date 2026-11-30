@@ -54,6 +54,15 @@ This study asks whether that advantage holds against GRPO when a regular languag
    answer-only problems, at 3 and 4 numbers. Those problems are dropped from the tests.
 7. **Precision.** A T4 has no bf16, so both models run in fp16, and the LoRA weights stay in fp32 with loss scaling.
 
+## Full run on AWS (`QUEUE_SET=nar-arith`)
+
+The paper's budget for all three arms on the SageMaker AI instance (an L4): 1,000 steps of 32 problems with 16 samples,
+evaluations every 100 steps on 100 problems per operand count, run 0. Each run resumes from its last saved step
+after a restart and stops at 13 hours to evaluate and save. Start it with
+`bash scripts/sagemaker/launch.sh next scripts/sagemaker/queue-nar-arith.env` once the non-autoregressive fix queue
+has ended. My estimate before any GPU timing is about 12.5 hours per arm, 38 hours and about $43 in all; the 40-hour
+machine timer bounds the start at $45. The Kaggle pilot's timing check replaces the estimate.
+
 ## Running
 
 - CPU checks: `python -m pytest -q tests/test_nar.py tests/test_arith.py`, then `python train/train_nar.py --smoke`.
