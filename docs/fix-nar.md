@@ -81,7 +81,8 @@ one in only 66 to 67% of pairs. The queue `QUEUE_SET=nar-fix-pair` replaces it w
 | GRPO-lik-wait | GRPO, half the answers after " Wait" (`--grpo-reward likelihood`) | the same log reward, turned into group-normalised advantages |
 
 Every other setting matches the full queue: run 0, 300 steps of 8 starts with 8 answers each, 2 tokens per denoising
-step, evaluations every 50 steps, and caps of 14 hours for SubTB and 12 for GRPO. The comparison is within the pair; the
+step and evaluations every 50 steps. The check run of 1 December measured 238 seconds per step for SubTB and 210 for
+GRPO, so the caps are 27 hours for SubTB and 24 for GRPO, under a 55-hour machine timer. The comparison is within the pair; the
 pair does not repeat run A's evaluation schedule or its line-end balance points.
 
 **The repair test.** Before either run trains, `--repair-test 8` samples 8 answers for each of 60 wrong and 60 clean
@@ -96,4 +97,10 @@ minus own answers. It writes `repair_test.jsonl` and stops.
 1. `bash scripts/sagemaker/launch.sh next scripts/sagemaker/queue-nar-fix-pair-check.env` runs the repair test, then 2
    steps of each run with small tests: about 1 to 1.5 hours and $1 to $2. `status` prints the repair test's counts.
 2. If the test passes and both runs train, `bash scripts/sagemaker/launch.sh next scripts/sagemaker/queue-nar-fix-pair.env`
-   starts the pair: about 22 hours and $26 (estimate), bounded at $34 by the 30-hour machine timer.
+   starts the pair: about 47 hours and $53 (estimate from the check run's step times, evaluations included), bounded
+   at $62 by the 55-hour machine timer.
+
+**1 December 2026.** The first check run trained both arms for 2 steps, and its repair test stopped after 24 minutes:
+the untuned SDAR sampled an id past its tokenizer, a padding row of its output layer, and decoding failed. The sampler
+and both replays now leave out every id from the tokenizer's size up (`nar.real_vocab`), and `Fix.text` skips such
+an id instead of failing.

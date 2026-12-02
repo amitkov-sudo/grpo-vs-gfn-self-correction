@@ -360,7 +360,11 @@ class Fix:
         return self.reward.log_rewards_ids(base, y, answers, lens)
 
     def text(self, ids):
-        return self.tok.decode([t for t in ids if t not in self.policy.eos_ids], skip_special_tokens=True)
+        # The sampler never writes an id past the tokenizer (nar.real_vocab); the check here keeps one such id from
+        # stopping a long run at decoding time, as it stopped the repair test on 1 Dec 2026 before that fix.
+        n_real = nar.real_vocab(self.policy) or float("inf")
+        return self.tok.decode([t for t in ids if t not in self.policy.eos_ids and t < n_real],
+                               skip_special_tokens=True)
 
     def step_stats(self, item, batch, answers, kind):
         texts = [self.text(x) for x in answers]
