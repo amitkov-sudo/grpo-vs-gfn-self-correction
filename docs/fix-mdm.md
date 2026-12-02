@@ -35,6 +35,10 @@ Dream-v0-Instruct-7B (`Dream-org/Dream-v0-Instruct-7B`, Apache-2.0) started as Q
 
 The estimate for the planned settings is about 100 seconds per start: 128 calls of a 7.6B model on about 3,400 tokens each (8 answers of about 420 tokens) on the L4, so about 3.5 hours per setting. The quick settings need 24 calls per start, about 40 minutes each. With about half an hour to set up and download the model, the queue takes about 9 to 12 hours. The machine timer stops the instance after 14 hours whatever happens. At $1.127 an hour that is about $10 to $13.50, and at most $15.80. The progress lines in `log.jsonl` (every 10 starts) show the real speed.
 
+## Result, 2 Dec 2026
+
+Both quick settings passed the gate (`results/2026-12-02-mdm-repair-test.md`): 6 picks repaired at temperature 1.0 against 2.62 for a random pick, and 7 at temperature 0.6 against 6.38. Training uses temperature 0.6 and no " Wait" answers. At 0.6 the text is clean and holds twice the repairs. After " Wait" the answers repaired less often than own answers, and on clean starts the reward picked them, opening with doubt. The planned settings (256 tokens, 2 per step) were stopped unrun, so training could start overnight.
+
 ## Training (`train/train_mdm.py`, `QUEUE_SET=mdm-pair`)
 
 Trajectory balance (TB) against GRPO on Dream-v0-Instruct-7B. Both runs share every setting but the method: the sampler, the likelihood reward, the starts in the same order, the LoRA adapter (rank 64, alpha 64, dropout 0, on q, k, v and o), the learning rate (1e-4 with 20 warm-up steps), gradient clipping at 1.0 and weight decay 0.01, as in the SDAR pair.
