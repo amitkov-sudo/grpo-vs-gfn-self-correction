@@ -8,9 +8,9 @@ over the allowed ids: the tokenizer's ordinary tokens and its end tokens. The ca
 waits for the positions before it.
 
 Position order:
-- "confidence": the m masked positions whose step distribution gives its top token the most mass. The choice
-  depends on the state alone, so a final canvas has one path, and its probability is the product of the
-  probabilities of its tokens along that path.
+- "confidence": the m masked positions where the model's own distribution (temperature 1) gives its top token
+  the most mass. The choice depends on the state alone, whatever the sampling temperature, so a final canvas has
+  one path, and its probability is the product of the probabilities of its tokens along that path.
 - "random": m masked positions drawn uniformly, as in Dream's alg="origin".
 
 Dream predicts the token at position i from its output at position i - 1, a shift it kept from the autoregressive
@@ -106,7 +106,9 @@ def sample(m, prompt, n, canvas_len, temperature=1.0, tokens_per_step=2, order="
             lg = logits[i].float().masked_fill(~allowed, NEG)
             lp = torch.log_softmax(lg / (temperature if temperature > 0 else 1.0), -1)
             if order == "confidence":
-                score = lp.max(-1).values                        # log-mass of the top token: a function of the state
+                # the top token's log-mass under the model's own distribution (temperature 1): a function of the
+                # state alone, the same at every sampling temperature, so the policy at temperature 1 has the path
+                score = torch.log_softmax(lg, -1).max(-1).values
             else:
                 score = torch.rand(L, device=dev)
             score = score.masked_fill(~free, NEG)

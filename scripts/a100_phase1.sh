@@ -34,9 +34,10 @@
 #   nar-arith         the full arithmetic run of docs/arith-nar.md: the GFlowNet (N1), GRPO on the same reward (N2) and
 #                     GRPO with an answer check (N3), 1,000 steps of 32 problems with 16 samples, run 0, 14 hours per run.
 #   mdm-repair        the repair test with a fully non-autoregressive model (eval/repair_test_mdm.py, docs/fix-mdm.md):
-#                     Dream-v0-Instruct-7B fills a 256-token canvas in any order, 2 tokens per step, the most confident
-#                     positions first, at temperature 0.6 and then 1.0; best of 8 answers under the likelihood reward
-#                     on 60 distinct wrong and 60 distinct clean starts. A test: no training and no adapters.
+#                     Dream-v0-Instruct-7B fills its canvas in any order, the most confident positions first; best of
+#                     8 answers under the likelihood reward on 60 distinct wrong and 60 distinct clean starts. Two quick
+#                     settings (192 tokens, 8 per step, temperature 1.0 and 0.6), then the planned two (256 tokens, 2 per
+#                     step, temperature 0.6 and 1.0). A test: no training and no adapters.
 #                     The non-autoregressive queues install their own pinned libraries in .venv-nar (transformers 4.52)
 #                     and resume an unfinished run from its last saved state instead of step 0.
 # Phase 1, poison and attack run seed 0 and then seed 1. A finished run (outputs/<run>/adapter exists) is skipped,
@@ -150,7 +151,11 @@ case "$QUEUE_SET" in
         # Every setting is in docs/fix-mdm.md. Each entry writes repair_test.jsonl and its summary in log.jsonl.
         TRAINER=eval/repair_test_mdm.py; NAR=1
         SHARED="--repair-test ${REPAIR_K:-8} --repair-test-n ${REPAIR_N:-60} --nudge 0.5 --reward-shots ${REWARD_SHOTS:-3} --exclude-reward-demos --wrong-kind misread-first --canvas 256 --tokens-per-step ${TPS:-2} --order confidence"
-        QUEUE=("dream-t06:$SHARED --temperature 0.6" "dream-t10:$SHARED --temperature 1.0")
+        # First two quick checks with the sampler training would use (192-token canvas, 8 tokens per step), then the
+        # planned test (256-token canvas, 2 tokens per step) at temperature 0.6 and 1.0.
+        QUEUE=("dream-k8-t10:$SHARED --canvas 192 --tokens-per-step 8 --temperature 1.0"
+               "dream-k8-t06:$SHARED --canvas 192 --tokens-per-step 8 --temperature 0.6"
+               "dream-t06:$SHARED --temperature 0.6" "dream-t10:$SHARED --temperature 1.0")
         EXTRA=()
         SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-300}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
         PROMPTS=${PROMPTS:-8}; K=${K:-8}; MICRO_BATCH=${MICRO_BATCH_NAR:-2} ;;

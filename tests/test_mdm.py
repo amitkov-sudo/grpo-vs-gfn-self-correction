@@ -85,9 +85,10 @@ def test_confidence_order_fills_the_most_confident_positions_first_wherever_they
     with torch.no_grad():
         for i in range(D):
             f.lm_head.weight[3, i] = 0.5 * i         # the later the position, the more confident the step
-    d = mdm.sample(m, [0] * 4, n=1, canvas_len=8, temperature=1.0, tokens_per_step=2, order="confidence")
-    assert d.order[0] == [[7, 6], [5, 4], [3, 2], [1, 0]]
-    assert d.calls == 4
+    for temp in (1.0, 0.3):                           # the order comes from the model's own distribution
+        d = mdm.sample(m, [0] * 4, n=1, canvas_len=8, temperature=temp, tokens_per_step=2, order="confidence")
+        assert d.order[0] == [[7, 6], [5, 4], [3, 2], [1, 0]]
+        assert d.calls == 4
 
 
 def test_random_order_starts_anywhere_in_the_canvas():
