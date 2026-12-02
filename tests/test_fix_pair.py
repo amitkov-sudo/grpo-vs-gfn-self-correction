@@ -52,3 +52,15 @@ def test_repair_test_fails_when_the_reward_avoids_repairs():
     assert s["wrong"]["pick_right"] == 0 and s["wrong"]["random_pick_right"] == 15.0
     assert s["nudged_minus_own_log_r"] == -19.0
     assert s["passes"] is False
+
+
+def test_confidence_order_with_subtb_needs_no_nudge():
+    with pytest.raises(SystemExit):
+        N.parse_args(["--task", "fix", "--method", "subtb", "--order", "confidence", "--nudge", "0.5"])
+    a = N.parse_args(["--task", "fix", "--method", "subtb", "--order", "confidence", "--sample-temp", "0.6"])
+    assert a.order == "confidence" and a.sample_temp == 0.6
+    a = N.parse_args(["--task", "fix", "--method", "grpo", "--grpo-reward", "likelihood", "--order", "confidence",
+                      "--nudge", "0.5", "--repair-test", "8"])          # the repair test only samples
+    assert a.repair_test == 8
+    with pytest.raises(SystemExit):
+        N.parse_args(["--task", "arith", "--sample-temp", "0.6"])

@@ -255,3 +255,64 @@ def test_ids_past_the_tokenizer_are_never_sampled(sd):
         assert torch.isfinite(tok_lp).all()
     finally:
         sd.tok = had
+
+
+@pytest.mark.parametrize("tps", [1, 2])
+def test_confidence_order_fills_the_most_confident_free_positions_and_replays_exactly(sd, tps):
+    """Inside a block the confidence order picks the free positions with the most top-token mass under the model's
+    own distribution; replay() reads the recorded path, so its terms equal the sampler's at temperature 1."""
+    b = nar.sample(sd, PROMPT, 3, max_new=16, generator=_gen(11), tokens_per_step=tps, pick="confidence",
+                   temperature=0.7)
+    tok, q, c = nar.replay(sd, b, with_grad=False)
+    tok_s, q_s, c_s = nar.replay_sequential(sd, b)
+    assert torch.allclose(tok.double(), b.rec_tok_lp, atol=1e-4) and torch.allclose(tok.double(), tok_s, atol=1e-4)
+    assert torch.allclose(nar.taken(b, q, c).double(), b.rec_stop_lp, atol=1e-4)
+    # the first step of every generated block took the most confident free positions of the block-start state
+    i, j = 0, 0
+    B, P = b.block, b.prompt_len
+    blk = b.first_block + j
+    x = b.x[i:i + 1].clone()
+    first_step = [int(p_) for p_, st in zip(b.order[i, j].tolist(), b.step_of[i, j].tolist()) if st == 0 and p_ >= 0]
+    free = [q_ for q_ in range(B) if blk * B + q_ >= P]
+    x[0, blk * B:(blk + 1) * B] = torch.where(torch.tensor([blk * B + q_ >= P for q_ in range(B)]),
+                                                torch.full((B,), sd.mask_id), x[0, blk * B:(blk + 1) * B])
+    from transformers.cache_utils import DynamicCache
+    cache = DynamicCache()
+    with torch.no_grad():
+        if blk > 0:
+            sd.model(x[:, :blk * B], attention_mask=nar._block_mask(blk, B, "cpu")[None], use_cache=True,
+                     store_kv=True, position_ids=torch.arange(blk * B)[None], past_key_values=cache)
+        lg = sd.model(x[:, blk * B:(blk + 1) * B], attention_mask=torch.ones(1, B, (blk + 1) * B, dtype=torch.bool),
+                      position_ids=torch.arange(blk * B, (blk + 1) * B)[None], past_key_values=cache, use_cache=True,
+                      store_kv=False).logits.float()[0]
+    tok_mask, _, _ = nar.vocab_masks(sd.model.config.vocab_size, sd.eos_ids, sd.mask_id, None, "cpu",
+                                     nar.real_vocab(sd))
+    conf = torch.softmax(lg.masked_fill(~tok_mask, float("-inf")), -1).amax(-1)
+    ranked = sorted((float(conf[q_]) for q_ in free), reverse=True)
+    assert all(float(conf[p_]) >= ranked[len(first_step) - 1] - 1e-6 for p_ in first_step), (first_step, conf[free])
+    with pytest.raises(ValueError):
+        nar.sample(sd, PROMPT, 1, max_new=4, pick="left-to-right")
+
+
+class _Scaled(torch.nn.Module):
+    """sd.model with its logits divided by t, to check replay(temperature=t) against replay at 1 of this model."""
+
+    def __init__(self, model, t):
+        super().__init__()
+        self.inner, self.t = model, t
+        self.config = model.config
+
+    def forward(self, *args, **kw):
+        out = self.inner(*args, **kw)
+        out.logits = out.logits / self.t
+        return out
+
+
+def test_replay_at_a_temperature_reads_the_tempered_policy(sd):
+    b = nar.sample(sd, PROMPT, 2, max_new=12, generator=_gen(12), temperature=0.5)
+    tok, q, c = nar.replay(sd, b, with_grad=False, temperature=0.5)
+    sd2 = sdar.SDAR(_Scaled(sd.model, 0.5), sd.tok, sd.mask_id, sd.eos_ids, sd.block)
+    tok2, q2, c2 = nar.replay(sd2, b, with_grad=False)
+    assert torch.allclose(tok, tok2, atol=1e-5) and torch.allclose(q, q2, atol=1e-5) and torch.allclose(c, c2, atol=1e-5)
+    tok1, _, _ = nar.replay(sd, b, with_grad=False)
+    assert not torch.allclose(tok, tok1)

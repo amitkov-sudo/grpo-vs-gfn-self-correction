@@ -116,8 +116,13 @@ def _block_mask(n_blocks, block, device):
 
 @torch.no_grad()
 def sample(sd, prompt_ids, n, max_new, temperature=1.0, allowed_ids=None, forced=None, min_new=0, generator=None,
-           tokens_per_step=1):
+           tokens_per_step=1, pick="random"):
     """Draw n trajectories for one prompt at the given temperature (0: greedy, for evaluation).
+
+    pick: how a step picks its positions inside the block. "random": uniformly among the free positions (P_B
+    uniform). "confidence": the free positions where the model's own distribution (temperature 1) gives its top
+    token the most mass, a function of the state alone at every sampling temperature, so a block's content has one
+    path and the position terms of P_F and P_B are both 0. Forced tokens come first either way.
 
     forced: optional list of n dicts {offset after the prompt: token id}. A forced token is an action of the
     behaviour policy, as a nudge is: the sampler writes a block's pending forced positions first, leftmost first,
@@ -130,6 +135,8 @@ def sample(sd, prompt_ids, n, max_new, temperature=1.0, allowed_ids=None, forced
     from transformers.cache_utils import DynamicCache
     model, B, mask_id = sd.model, sd.block, sd.mask_id
     greedy = temperature == 0
+    if pick not in ("random", "confidence"):
+        raise ValueError(f"unknown pick {pick!r}")
     T = 1.0 if greedy else temperature
     m_step = max(1, int(tokens_per_step))
     dev = next(model.parameters()).device
@@ -205,7 +212,7 @@ def sample(sd, prompt_ids, n, max_new, temperature=1.0, allowed_ids=None, forced
             pend = (forced_tok[:, sl] >= 0) & free
             has_pend = pend.any(1, keepdim=True)
             cand = torch.where(has_pend, pend, free)
-            if greedy:
+            if greedy or pick == "confidence":
                 conf = torch.softmax(logits.masked_fill(~tok_mask, NEG), -1).amax(-1)
                 score = conf
             else:
@@ -316,8 +323,10 @@ def _layout(batch, i, mask_id):
     return ids, pos, mask, tok_rows, stop_rows
 
 
-def replay(sd, batch, allowed_ids=None, with_grad=True, micro_batch=8, adapter_off=False):
-    """Per-block log-probabilities of batch's trajectories at temperature 1 under sd.model.
+def replay(sd, batch, allowed_ids=None, with_grad=True, micro_batch=8, adapter_off=False, temperature=1.0):
+    """Per-block log-probabilities of batch's trajectories at the given temperature (1: the model's own
+    distribution, the GFlowNet's policy) under sd.model. GRPO trains the sampler it draws from, so it replays at its
+    sampling temperature.
 
     Returns tok_lp [n, J] (sum of the token terms in each block), q_lp [n, J] (log q, the stop probability at the
     start of block j) and c_lp [n, J] (log (1 - q)), the last two 0 where no decision was taken; all differentiable
@@ -347,6 +356,8 @@ def replay(sd, batch, allowed_ids=None, with_grad=True, micro_batch=8, adapter_o
                 ids[r, :k], pos[r, :k], att[r, :k, :k] = i_, p_, mk
             logits = model(ids.to(dev), attention_mask=att[:, None].to(dev), position_ids=pos.to(dev),
                            use_cache=False).logits.float()
+            if temperature != 1.0:
+                logits = logits / temperature
             for r, (_, _, _, trows, srows) in enumerate(lays):
                 i = s + r
                 if trows:

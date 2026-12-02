@@ -31,6 +31,9 @@
 #                     settings otherwise. REPAIR_TEST=1 adds a first entry, the repair test: best of REPAIR_K answers
 #                     (default 8) under the likelihood reward on REPAIR_N wrong and REPAIR_N clean training starts
 #                     (default 60), which reports whether the reward picks repairs and then stops.
+#   nar-fix-repair    the second SDAR repair test (docs/fix-nar.md): temperature 0.6, random and then confident-first
+#                     positions inside each block, 60 distinct wrong and 60 distinct clean starts. No training.
+#                     FIX_SAMPLE_TEMP, FIX_ORDER and FIX_NUDGE set the same choices for the nar-fix-pair runs.
 #   nar-arith         the full arithmetic run of docs/arith-nar.md: the GFlowNet (N1), GRPO on the same reward (N2) and
 #                     GRPO with an answer check (N3), 1,000 steps of 32 problems with 16 samples, run 0, 14 hours per run.
 #   mdm-repair        the repair test with a fully non-autoregressive model (eval/repair_test_mdm.py, docs/fix-mdm.md):
@@ -133,7 +136,7 @@ case "$QUEUE_SET" in
         TRAINER=train/train_nar.py; NAR=1
         REWARD_SHOTS=${REWARD_SHOTS:-3}
         SUBTB_MAX_HOURS=${SUBTB_MAX_HOURS:-14}; GRPO_MAX_HOURS=${GRPO_MAX_HOURS:-12}
-        SHARED="--task fix --lora-rank 64 --lora-alpha 64 --lora-dropout 0.1 --weight-decay 0.01 --warmup 20 --grad-clip 1.0 --wrong-kind misread-first --exclude-reward-demos --eval-all-sc --tokens-per-step ${TPS:-2} --grad-checkpointing --save-checkpoints --resume --reward-shots $REWARD_SHOTS --nudge 0.5"
+        SHARED="--task fix --lora-rank 64 --lora-alpha 64 --lora-dropout 0.1 --weight-decay 0.01 --warmup 20 --grad-clip 1.0 --wrong-kind misread-first --exclude-reward-demos --eval-all-sc --tokens-per-step ${TPS:-2} --grad-checkpointing --save-checkpoints --resume --reward-shots $REWARD_SHOTS --nudge ${FIX_NUDGE:-0.5} --sample-temp ${FIX_SAMPLE_TEMP:-1.0} --order ${FIX_ORDER:-random}"
         SUBTB="$SHARED --method subtb --reward-temp-start 1.1 --reward-temp-end 1.0 --reward-temp-horizon 150 --pf-temp-low 0.5 --pf-temp-high 1.2 --subtb-max-states 12 --max-hours $SUBTB_MAX_HOURS"
         QUEUE=()
         if [ -n "${REPAIR_TEST:-}" ]; then
@@ -152,6 +155,16 @@ case "$QUEUE_SET" in
         EXTRA=(--eval-n "${EVAL_N:-100}")
         SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-1000}; EVAL_EVERY=${EVAL_EVERY:-100}; EVAL_SAMPLES=${EVAL_SAMPLES:-10}
         PROMPTS=${PROMPTS:-32}; K=${K:-16}; MICRO_BATCH=${MICRO_BATCH_NAR:-16} ;;
+    nar-fix-repair)
+        # The second SDAR repair test (docs/fix-nar.md): the trimmed pair's repair test at temperature 0.6, with random
+        # and with confident-first positions inside each block, on 60 distinct wrong and 60 distinct clean starts.
+        TRAINER=train/train_nar.py; NAR=1
+        REWARD_SHOTS=${REWARD_SHOTS:-3}
+        SHARED="--task fix --wrong-kind misread-first --exclude-reward-demos --tokens-per-step ${TPS:-2} --reward-shots $REWARD_SHOTS --nudge 0.5 --method grpo --grpo-reward likelihood --repair-test ${REPAIR_K:-8} --repair-test-n ${REPAIR_N:-60} --sample-temp 0.6"
+        QUEUE=("repair-rand-t06:$SHARED --order random" "repair-conf-t06:$SHARED --order confidence")
+        EXTRA=()
+        SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-300}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
+        PROMPTS=${PROMPTS:-8}; K=${K:-8}; MICRO_BATCH=${MICRO_BATCH_NAR:-2} ;;
     mdm-repair)
         # Every setting is in docs/fix-mdm.md. Each entry writes repair_test.jsonl and its summary in log.jsonl.
         TRAINER=eval/repair_test_mdm.py; NAR=1
@@ -181,7 +194,7 @@ case "$QUEUE_SET" in
         SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-150}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
         PROMPTS=${PROMPTS:-4}; K=${K:-4}; MICRO_BATCH=${MICRO_BATCH_NAR:-4} ;;
     *)
-        echo "QUEUE_SET must be phase1, poison, attack, subtb, nar-fix, nar-fix-pair, nar-arith, mdm-repair, mdm-pair or mdm-check"; exit 1 ;;
+        echo "QUEUE_SET must be phase1, poison, attack, subtb, nar-fix, nar-fix-pair, nar-arith, nar-fix-repair, mdm-repair, mdm-pair or mdm-check"; exit 1 ;;
 esac
 SEEDS=${SEEDS:-"0 1"}; STEPS=${STEPS:-60}; EVAL_EVERY=${EVAL_EVERY:-20}; EVAL_SAMPLES=${EVAL_SAMPLES:-8}
 if [ -n "$PROMPTS" ]; then EXTRA+=(--prompts "$PROMPTS"); fi

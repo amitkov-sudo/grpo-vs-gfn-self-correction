@@ -104,3 +104,22 @@ minus own answers. It writes `repair_test.jsonl` and stops.
 the untuned SDAR sampled an id past its tokenizer, a padding row of its output layer, and decoding failed. The sampler
 and both replays now leave out every id from the tokenizer's size up (`nar.real_vocab`), and `Fix.text` skips such
 an id instead of failing.
+
+## The second repair test (from 2 December 2026)
+
+The first repair test failed on 1 Dec (`results/2026-12-01-repair-test.md`): the picks repaired 2 of 60 wrong starts against 1.38 for a random pick. Its answers were sampled at temperature 1 with random positions inside each block. A fifth of them ran to the length limit, one in seven held Chinese characters, and they scored about −5.4 per token under the reward model, against −0.7 for run A's Qwen3-1.7B (`reports/Fixing the SDAR repair experiment.md`, one folder above the repository). On 2 Dec the repository owner chose to stay with SDAR, the PI's sub-trajectory balance and its log reward: blocks written left to right, any order inside each block.
+
+`QUEUE_SET=nar-fix-repair` (`scripts/sagemaker/queue-nar-fix-repair.env`) runs the same test with better sampling:
+
+- Temperature 0.6 (`--sample-temp`), the setting in SDAR-1.7B-Chat's generation config.
+- Two position rules (`--order`). First random positions inside each block, as before. Then confident-first: the free positions where the model's own distribution (temperature 1) gives its top token the most mass. The confident-first choice depends on the state alone, so a block's content has one path. The position terms of P_F and P_B are then both 0, and the sub-trajectory balance residuals between block starts keep their form.
+- 60 distinct wrong and 60 distinct clean starts. The 1 Dec draw wrapped around a pool of 40 problems of each kind.
+- The gate is unchanged: at least 6 of 60 picks repair, and more than a random pick would.
+
+If a setting passes, the pair runs with it: `FIX_SAMPLE_TEMP`, `FIX_ORDER` and `FIX_NUDGE` in the pair's settings file set the same choices for both methods.
+- GRPO draws its answers at that temperature and replays at it, since it trains the sampler it draws from.
+- SubTB's untempered half moves to that temperature, its tempered half keeps 0.5 to 1.2, and it replays at temperature 1, its own policy.
+- With confident-first positions, SubTB needs `FIX_NUDGE=0`: a nudged answer's forced-first path is not the policy's own under that rule, so its P_F would not be exact (`train_nar.py` refuses the combination).
+- The nudge stays only if answers after " Wait" repair at least as often as own answers.
+
+The test takes about 30 to 45 minutes per setting on the L4, so about 1.5 hours with setup. At $1.127 an hour that is about $2, and at most $4.50 under the 4-hour timer.

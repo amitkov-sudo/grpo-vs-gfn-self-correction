@@ -64,6 +64,12 @@ def parse_args(argv=None):
                    help="fix: sample this many answers per training start with the training mix, keep the one with "
                         "the highest likelihood reward, report its repairs and false alarms, and stop")
     p.add_argument("--repair-test-n", type=int, default=60, help="fix: wrong starts, and clean starts, in the repair test")
+    p.add_argument("--sample-temp", type=float, default=1.0,
+                   help="fix: temperature of the answers both methods draw (GRPO's own, SubTB's untempered half, the "
+                        "nudged ones and the repair test's); SubTB's tempered half keeps --pf-temp-low/high. GRPO "
+                        "replays at it, since it trains the sampler it draws from; SubTB replays at 1")
+    p.add_argument("--order", choices=["random", "confidence"], default="random",
+                   help="fix: how a step picks positions inside a block (selfcorrect/nar.py, sample)")
     p.add_argument("--wrong-kind", choices=["random", "misread-first"], default="misread-first")
     p.add_argument("--exclude-reward-demos", action="store_true")
     p.add_argument("--answer-template", default=" The answer is {}.")
@@ -118,6 +124,11 @@ def parse_args(argv=None):
         p.error("--grpo-reward likelihood is for --task fix --method grpo; arithmetic GRPO already uses the likelihood")
     if a.repair_test and a.task != "fix":
         p.error("--repair-test needs --task fix")
+    if (a.sample_temp != 1.0 or a.order != "random") and a.task != "fix":
+        p.error("--sample-temp and --order are for --task fix")
+    if a.order == "confidence" and a.method == "subtb" and a.nudge and not a.repair_test:
+        p.error("--order confidence with SubTB needs --nudge 0: a nudged answer's forced-first path is not the "
+                "policy's own under the confidence order, so its P_F would not be exact")
     for key, val in TASK_DEFAULTS[a.task].items():
         if getattr(a, key) is None:
             setattr(a, key, val)
@@ -338,17 +349,18 @@ class Fix:
         n_own = a.k - a.n_nudge
         if a.method == "subtb":
             n_t1 = n_own // 2 + n_own % 2
-            groups += [(n_t1, 1.0, None), (n_own - n_t1, self.pf_temp, None)]
+            groups += [(n_t1, a.sample_temp, None), (n_own - n_t1, self.pf_temp, None)]
         else:
-            groups.append((n_own, 1.0, None))
+            groups.append((n_own, a.sample_temp, None))
         if a.n_nudge:
             nudged = T.encode(self.tok, text + data.NUDGE)
             if nudged[:len(base)] != base:
                 raise ValueError("the nudge changes the tokens before it")
             forced = {off: t for off, t in enumerate(nudged[len(base):])}
-            groups.append((a.n_nudge, 1.0, forced))
+            groups.append((a.n_nudge, a.sample_temp, forced))
         parts = [nar.sample(self.policy, base, m, a.max_new, temperature=temp, min_new=a.min_new,
-                            forced=[forced] * m if forced else None, tokens_per_step=a.tokens_per_step)
+                            forced=[forced] * m if forced else None, tokens_per_step=a.tokens_per_step,
+                            pick=a.order)
                  for m, temp, forced in groups if m]
         self.nudged = [False] * n_own + [True] * a.n_nudge
         return nar.concat(parts), "mixed", self.pf_temp
@@ -511,7 +523,8 @@ def question_step(a, task, item, rng, step, scaler):
         stats["log_r"] = sum(final) / len(final)
     policy.model.train()
     tok_lp, q_lp, c_lp = nar.replay(policy, batch, allowed_ids=getattr(task, "allowed", None), with_grad=True,
-                                    micro_batch=a.micro_batch)
+                                    micro_batch=a.micro_batch,
+                                    temperature=a.sample_temp if a.method != "subtb" else 1.0)
     if a.method == "subtb":
         tr = reward_temp(a, step)
         log_f, seg, n_states = nar.subtb_inputs(batch, tok_lp, q_lp, c_lp, log_r, tr, a.subtb_max_states or None)
@@ -537,31 +550,37 @@ def _mean(xs):
 def repair_test(a, task, out_dir):
     """Best of K under the likelihood reward, on training starts of the fix task.
 
-    For each start, the policy writes a.repair_test answers with the training mix (own answers at temperature 1 and
-    a share a.nudge written after " Wait"), the reward scores each, and the highest-scoring one is kept. A method that
+    For each start, the policy writes a.repair_test answers with the training mix (own answers at --sample-temp and
+    a share a.nudge written after " Wait", positions picked by --order), the reward scores each, and the highest-scoring one is kept. A method that
     matches or maximises this reward can only learn to repair wrong starts if such picks repair them more often than a
     random answer does; on clean starts the picks show whether the reward favours opening with doubt.
     """
     k_was, method_was = a.k, a.method
-    a.k, a.method = a.repair_test, "grpo"           # GRPO's groups: own answers at temperature 1, then the nudged ones
+    a.k, a.method = a.repair_test, "grpo"           # GRPO's groups: own answers at --sample-temp, then the nudged ones
     a.n_nudge = round(a.k * a.nudge)
     rng = random.Random(a.seed + 7)
     want = {"wrong": a.repair_test_n, "clean": a.repair_test_n}
     rows = []
     task.policy.model.eval()
-    for _ in range(40 * (a.repair_test_n + 1)):
-        if not any(want.values()):
-            break
-        item = task.starts.next(1)[0]
-        if want.get(item["kind"], 0) <= 0:
-            continue
-        want[item["kind"]] -= 1
+    # distinct problems in training order: a pool large enough that the draw never wraps around it (the 1 Dec test
+    # drew its 60 starts of each kind from 40 problems, because its two-step settings made the pool small)
+    pool = T.Starts(SimpleNamespace(**{**vars(task.ta), "steps": max(task.ta.steps, -(-(2 * a.repair_test_n + 32)
+                                                                                       // task.ta.prompts))})).items
+    picked, seen = [], set()
+    for it in pool:
+        if want.get(it["kind"], 0) > 0 and it["id"] not in seen:
+            seen.add(it["id"])
+            want[it["kind"]] -= 1
+            picked.append(it)
+    if any(want.values()):
+        raise RuntimeError(f"the pool of starts is too small; still missing {want}")
+    for item in picked:
         batch, _, _ = task.batch(item, rng)
         answers = [batch.answer_ids(i) for i in range(batch.x.shape[0])]
         ends = [[nar.stop_points(batch, i)[-1]] for i in range(len(answers))]
         log_r = [float(v[-1]) for v in task.rewards(item, batch, answers, ends)]
         texts = [task.text(x) for x in answers]
-        rows.append({"kind": item["kind"], "gold": item["gold"], "nudged": list(task.nudged),
+        rows.append({"id": item["id"], "kind": item["kind"], "gold": item["gold"], "nudged": list(task.nudged),
                      "right": [bool(scoring.reward(t, item["gold"])) for t in texts],
                      "doubt": [bool(scoring.opens_with_doubt(t)) for t in texts],
                      "log_r": [round(x, 3) for x in log_r], "pick": max(range(len(log_r)), key=log_r.__getitem__),
