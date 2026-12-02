@@ -73,6 +73,8 @@ class Draw:
     canvas: torch.Tensor        # [n, L] final tokens
     calls: int                  # model calls, one per step
     order: list                 # order[i][s]: the canvas offsets sample i filled at step s
+    logp1: list = None          # logp1[i]: log-probability at temperature 1 of the tokens sample i drew (not forced)
+    fixed: torch.Tensor = None  # [n, L] bool: the positions filled before the first step (forced tokens)
 
 
 @torch.no_grad()
@@ -91,7 +93,8 @@ def sample(m, prompt, n, canvas_len, temperature=1.0, tokens_per_step=2, order="
                 raise ValueError("a forced token falls outside the canvas")
             x[i, P + off] = t
     allowed = m.allowed.to(dev)
-    calls, trace = 0, [[] for _ in range(n)]
+    fixed = x[:, P:] != m.mask_id
+    calls, trace, logp1 = 0, [[] for _ in range(n)], [0.0] * n
     while True:
         masked = x[:, P:] == m.mask_id                           # [n, L]
         if not masked.any():
@@ -105,10 +108,11 @@ def sample(m, prompt, n, canvas_len, temperature=1.0, tokens_per_step=2, order="
                 continue
             lg = logits[i].float().masked_fill(~allowed, NEG)
             lp = torch.log_softmax(lg / (temperature if temperature > 0 else 1.0), -1)
+            lp1 = torch.log_softmax(lg, -1)
             if order == "confidence":
                 # the top token's log-mass under the model's own distribution (temperature 1): a function of the
                 # state alone, the same at every sampling temperature, so the policy at temperature 1 has the path
-                score = torch.log_softmax(lg, -1).max(-1).values
+                score = lp1.max(-1).values
             else:
                 score = torch.rand(L, device=dev)
             score = score.masked_fill(~free, NEG)
@@ -123,7 +127,72 @@ def sample(m, prompt, n, canvas_len, temperature=1.0, tokens_per_step=2, order="
                 t = torch.multinomial(rows.exp(), 1).squeeze(-1)
             x[i, P + pos] = t
             trace[i].append(pos.tolist())
-    return Draw(x[:, P:], calls, trace)
+            logp1[i] += float(lp1[pos, t].sum())
+    return Draw(x[:, P:], calls, trace, logp1, fixed)
+
+
+@torch.no_grad()
+def derive_path(m, prompt, canvases, tokens_per_step):
+    """The path the confidence-order policy takes to each given canvas from the empty canvas, every token an action
+    (forced ones included), and its log-probability at temperature 1. For answers the policy did not write itself,
+    such as those after a forced " Wait"."""
+    dev = next(m.model.parameters()).device
+    canvases = canvases.to(dev)
+    n, L = canvases.shape
+    P = len(prompt)
+    x = torch.full((n, P + L), m.mask_id, dtype=torch.long, device=dev)
+    x[:, :P] = torch.tensor(prompt, dtype=torch.long, device=dev)
+    allowed = m.allowed.to(dev)
+    calls, trace, logp1 = 0, [[] for _ in range(n)], [0.0] * n
+    while True:
+        masked = x[:, P:] == m.mask_id
+        if not masked.any():
+            break
+        logits = canvas_logits(m, x, P, L)
+        calls += 1
+        for i in range(n):
+            free = masked[i]
+            if not free.any():
+                continue
+            lp1 = torch.log_softmax(logits[i].float().masked_fill(~allowed, NEG), -1)
+            score = lp1.max(-1).values.masked_fill(~free, NEG)
+            pos = score.topk(min(tokens_per_step, L, int(free.sum()))).indices
+            t = canvases[i, pos]
+            x[i, P + pos] = t
+            trace[i].append(pos.tolist())
+            logp1[i] += float(lp1[pos, t].sum())
+    return Draw(canvases, calls, trace, logp1, torch.zeros_like(canvases, dtype=torch.bool))
+
+
+def state_batches(m, prompt, draw, pairs, micro_batch, temperature=1.0):
+    """For each (sample i, step t) in pairs, rebuild the state before step t (forced tokens and the tokens of steps
+    before t in place, mask ids elsewhere) and compute, with gradients, the log-probability at the given temperature
+    of the tokens sample i wrote at step t. Yields (the pairs of one micro-batch, a tensor of their log-probabilities),
+    so the caller can run backward on each micro-batch before the next one."""
+    dev = next(m.model.parameters()).device
+    P, L = len(prompt), draw.canvas.shape[1]
+    canvas = draw.canvas.to(dev)
+    prompt_t = torch.tensor(prompt, dtype=torch.long, device=dev)
+    allowed = m.allowed.to(dev)
+    off = P - 1 if m.shift else P
+    for s in range(0, len(pairs), micro_batch):
+        mb = pairs[s:s + micro_batch]
+        x = torch.full((len(mb), P + L), m.mask_id, dtype=torch.long, device=dev)
+        x[:, :P] = prompt_t
+        for j, (i, t) in enumerate(mb):
+            keep = draw.fixed[i].to(dev).clone()
+            done = [q for step in draw.order[i][:t] for q in step]
+            if done:
+                keep[torch.tensor(done, device=dev)] = True
+            x[j, P:] = torch.where(keep, canvas[i], torch.full_like(canvas[i], m.mask_id))
+        h = m.model.model(input_ids=x, use_cache=False).last_hidden_state
+        lps = []
+        for j, (i, t) in enumerate(mb):
+            pos = torch.tensor(draw.order[i][t], device=dev)
+            lg = m.model.lm_head(h[j, off + pos]).float().masked_fill(~allowed, NEG)
+            lp = torch.log_softmax(lg / temperature, -1)
+            lps.append(lp.gather(-1, canvas[i, pos][:, None]).sum())
+        yield mb, torch.stack(lps)
 
 
 def answer(m, canvas_row):

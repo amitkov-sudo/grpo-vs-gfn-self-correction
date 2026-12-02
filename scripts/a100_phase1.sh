@@ -38,6 +38,10 @@
 #                     8 answers under the likelihood reward on 60 distinct wrong and 60 distinct clean starts. Two quick
 #                     settings (192 tokens, 8 per step, temperature 1.0 and 0.6), then the planned two (256 tokens, 2 per
 #                     step, temperature 0.6 and 1.0). A test: no training and no adapters.
+#   mdm-pair          trajectory balance against GRPO on Dream-v0-Instruct-7B (train/train_mdm.py, docs/fix-mdm.md):
+#                     one likelihood reward, one sampler (MDM_CANVAS tokens, TPS per step, MDM_TEMP), MDM_NUDGE of each
+#                     group after " Wait", 150 steps of 4 starts with 4 answers, MDM_REPLAY steps per answer in the
+#                     gradient estimate, run 0, TB_MAX_HOURS and GRPO_MAX_HOURS per run.
 #                     The non-autoregressive queues install their own pinned libraries in .venv-nar (transformers 4.52)
 #                     and resume an unfinished run from its last saved state instead of step 0.
 # Phase 1, poison and attack run seed 0 and then seed 1. A finished run (outputs/<run>/adapter exists) is skipped,
@@ -159,8 +163,16 @@ case "$QUEUE_SET" in
         EXTRA=()
         SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-300}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
         PROMPTS=${PROMPTS:-8}; K=${K:-8}; MICRO_BATCH=${MICRO_BATCH_NAR:-2} ;;
+    mdm-pair)
+        # Every setting is in docs/fix-mdm.md. Both runs share every setting but the method.
+        TRAINER=train/train_mdm.py; NAR=1
+        SHARED="--reward-shots ${REWARD_SHOTS:-3} --exclude-reward-demos --wrong-kind misread-first --canvas ${MDM_CANVAS:-192} --tokens-per-step ${TPS:-8} --temperature ${MDM_TEMP:-1.0} --nudge ${MDM_NUDGE:-0} --replay-steps ${MDM_REPLAY:-8} --save-every 25 --resume"
+        QUEUE=("TB:$SHARED --method tb --max-hours ${TB_MAX_HOURS:-7}" "GRPO:$SHARED --method grpo --max-hours ${GRPO_MAX_HOURS:-7}")
+        EXTRA=()
+        SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-150}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
+        PROMPTS=${PROMPTS:-4}; K=${K:-4}; MICRO_BATCH=${MICRO_BATCH_NAR:-4} ;;
     *)
-        echo "QUEUE_SET must be phase1, poison, attack, subtb, nar-fix, nar-fix-pair, nar-arith or mdm-repair"; exit 1 ;;
+        echo "QUEUE_SET must be phase1, poison, attack, subtb, nar-fix, nar-fix-pair, nar-arith, mdm-repair or mdm-pair"; exit 1 ;;
 esac
 SEEDS=${SEEDS:-"0 1"}; STEPS=${STEPS:-60}; EVAL_EVERY=${EVAL_EVERY:-20}; EVAL_SAMPLES=${EVAL_SAMPLES:-8}
 if [ -n "$PROMPTS" ]; then EXTRA+=(--prompts "$PROMPTS"); fi
@@ -321,6 +333,7 @@ case "${1:-}" in
         if [ -n "$NAR" ]; then
             "$RUN_PY" -m pytest -q tests/test_nar.py tests/test_arith.py tests/test_mdm.py
             case "$QUEUE_SET" in
+                mdm-pair) smoke=(train/train_mdm.py --smoke --method tb --nudge 0.5 --run smoke-mdm-train) ;;
                 mdm-*) smoke=(eval/repair_test_mdm.py --smoke --run smoke-mdm) ;;
                 nar-fix*) smoke=(train/train_nar.py --smoke --task fix) ;;
                 *) smoke=(train/train_nar.py --smoke --task arith) ;;

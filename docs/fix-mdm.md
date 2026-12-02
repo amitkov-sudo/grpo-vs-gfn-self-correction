@@ -35,14 +35,25 @@ Dream-v0-Instruct-7B (`Dream-org/Dream-v0-Instruct-7B`, Apache-2.0) started as Q
 
 The estimate for the planned settings is about 100 seconds per start: 128 calls of a 7.6B model on about 3,400 tokens each (8 answers of about 420 tokens) on the L4, so about 3.5 hours per setting. The quick settings need 24 calls per start, about 40 minutes each. With about half an hour to set up and download the model, the queue takes about 9 to 12 hours. The machine timer stops the instance after 14 hours whatever happens. At $1.127 an hour that is about $10 to $13.50, and at most $15.80. The progress lines in `log.jsonl` (every 10 starts) show the real speed.
 
-## After the test
+## Training (`train/train_mdm.py`, `QUEUE_SET=mdm-pair`)
 
-The test trains nothing. If a setting passes, training SubTB and GRPO on Dream costs more than on SDAR. An exact step log-probability needs one model call per step for every answer, because a full-attention model has no block cache to reuse. Options are a shorter canvas with more tokens per step, or the program's A100. That choice waits for the result.
+Trajectory balance (TB) against GRPO on Dream-v0-Instruct-7B. Both runs share every setting but the method: the sampler, the likelihood reward, the starts in the same order, the LoRA adapter (rank 64, alpha 64, dropout 0, on q, k, v and o), the learning rate (1e-4 with 20 warm-up steps), gradient clipping at 1.0 and weight decay 0.01, as in the SDAR pair.
+
+- Each step: 4 training starts, 4 answers each, sampled with the confidence order on a 192-token canvas at 8 tokens per step (24 steps per answer). The temperature (MDM_TEMP) and the share of answers after " Wait" (MDM_NUDGE) come from the repair test.
+- GRPO weights each answer by its group-normalised log R, as the GRPO arm of `train_nar.py` with `--grpo-reward likelihood`. It treats answers after " Wait" as its own samples, as T4 did in run A.
+- TB estimates log Z per start as the group mean, as `losses.tb_residuals` does, and minimises the group variance of delta = log P(x) − log R(x) / tau. The reward temperature tau falls from 1.1 to 1.0 over 150 steps, as in the SDAR runs. Answers after " Wait" are off-policy for TB: `mdm.derive_path` rebuilds their path under the policy's own order from the empty canvas, so log P(x) includes the " Wait" tokens.
+- Why TB and not the modified sub-trajectory balance of Hu et al. (2024): that objective reads the reward of every prefix, since a left-to-right model can stop after any prefix. A partly filled canvas is no text and has no reward, so the balance holds between the empty and the full canvas. TB is the sub-trajectory balance case with a single sub-trajectory. This is a departure from the PI's request of 25 Nov, and the draft has to say so.
+- log P(x) at temperature 1 is exact: the sampler records every drawn token's log-probability, and a replay of every step returns the same total (`tests/test_mdm.py`). The gradient of log P(x) uses 8 of each answer's steps, drawn at random and scaled by steps / 8. This estimate is unbiased, and both methods use it.
+- Evaluations at steps 0, 50, 100 and 150: the greedy fix test with the training sampler at temperature 0 on the wrong and clean starts of the 60 GSM8K-SC test problems. The counts match the other trainers (`T.greedy_summary`): fix rate, right answers on clean starts, false alarms. There is no location test and no sampled evaluation, to save time.
+- State for `--resume` every 25 steps. A run that would pass its cap (7 hours) stops training, evaluates and saves.
+
+Estimated time per step on the L4: about 35 seconds of sampling, 45 seconds of replay (128 states with gradients) and 5 seconds of scoring, so about 1.5 minutes. That makes about 4 hours per run with evaluations, and 8 to 10 hours for the pair. At $1.127 an hour that is about $10 to $11, and at most $18 under the 16-hour timer. The first steps' `t_step` and `gpu_peak_gb` in `log.jsonl` show the real figures.
 
 ## Launch
 
 ```
 GH_TOKEN="$(gh auth token --hostname github.com --user amitkov-sudo)" bash scripts/sagemaker/launch.sh next scripts/sagemaker/queue-mdm-repair.env
+GH_TOKEN="$(gh auth token --hostname github.com --user amitkov-sudo)" bash scripts/sagemaker/launch.sh next scripts/sagemaker/queue-mdm-pair.env
 ```
 
 The instance must be stopped first. `bash scripts/sagemaker/launch.sh status` shows progress.

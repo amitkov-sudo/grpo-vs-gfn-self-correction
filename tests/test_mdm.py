@@ -137,3 +137,77 @@ def test_the_repair_test_takes_distinct_starts_in_training_order():
     a = R.parse_args(["--steps", "2", "--prompts", "8", "--repair-test-n", "60"])
     ta = R.task_args(a, "{}")
     assert ta.steps * ta.prompts >= 2 * 60 + 32       # the pool holds every start the test needs
+
+
+class Contextual(torch.nn.Module):
+    """Hidden state i depends on position i and on every token: a full-attention stand-in whose confidences change
+    as the canvas fills."""
+
+    def __init__(self):
+        super().__init__()
+        torch.manual_seed(3)
+        self.emb = torch.nn.Embedding(V, D)
+        self.mix = torch.nn.Linear(D, D)
+
+    def forward(self, input_ids, use_cache=False):
+        n, s = input_ids.shape
+        e = self.emb(input_ids)
+        pos = torch.zeros(n, s, D)
+        pos[:, torch.arange(s), torch.arange(s)] = 1.0
+        h = pos + e + self.mix(e.mean(1, keepdim=True))
+        return SimpleNamespace(last_hidden_state=h)
+
+
+def make_contextual():
+    f = Fake()
+    f.model = Contextual()
+    torch.manual_seed(4)
+    torch.nn.init.normal_(f.lm_head.weight, std=1.0)
+    return mdm.wrap(f, FakeTok()), f
+
+
+def test_the_recorded_log_probability_matches_a_replay_of_every_step():
+    m, _ = make_contextual()
+    torch.manual_seed(5)
+    d = mdm.sample(m, [1, 2, 3], n=3, canvas_len=9, temperature=1.0, tokens_per_step=2,
+                   forced=[{0: 7}, None, None])
+    pairs = [(i, t) for i in range(3) for t in range(len(d.order[i]))]
+    total = [0.0] * 3
+    for mb, lps in mdm.state_batches(m, [1, 2, 3], d, pairs, micro_batch=4):
+        for (i, _), lp in zip(mb, lps.tolist()):
+            total[i] += lp
+    assert total == pytest.approx(d.logp1, abs=1e-4)      # the forced token is not one of the sample's actions
+    assert d.fixed[0, 0] and not d.fixed[1].any()
+
+
+def test_derive_path_finds_the_sampler_s_own_path_and_prices_forced_tokens():
+    m, _ = make_contextual()
+    torch.manual_seed(6)
+    d = mdm.sample(m, [1, 2, 3], n=2, canvas_len=9, temperature=1.0, tokens_per_step=2)
+    p = mdm.derive_path(m, [1, 2, 3], d.canvas, tokens_per_step=2)
+    assert p.order == d.order and p.logp1 == pytest.approx(d.logp1, abs=1e-4)
+    f = mdm.sample(m, [1, 2, 3], n=1, canvas_len=9, temperature=1.0, tokens_per_step=2, forced=[{0: 7}])
+    q = mdm.derive_path(m, [1, 2, 3], f.canvas, tokens_per_step=2)
+    assert sorted(x for st in q.order[0] for x in st) == list(range(9))   # the forced token is an action here
+    assert q.logp1[0] != pytest.approx(f.logp1[0])
+    pairs = [(0, t) for t in range(len(q.order[0]))]
+    assert sum(float(lps.detach().sum()) for _, lps in mdm.state_batches(m, [1, 2, 3], q, pairs, 3)) == pytest.approx(
+        q.logp1[0], abs=1e-4)
+
+
+def _trainer():
+    spec = importlib.util.spec_from_file_location("train_mdm", os.path.join(ROOT, "train", "train_mdm.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_grpo_and_tb_weights():
+    M = _trainer()
+    a = M.parse_args(["--method", "grpo", "--k", "2"])
+    w, var = M.weights(a, [-1.0, -3.0, -5.0, -5.0], [-10.0, -10.0, -2.0, -4.0], step=150)
+    assert var is None and w[0] < 0 < w[1] and w[2] == w[3] == 0.0      # the better answer gets the negative weight
+    b = M.parse_args(["--method", "tb", "--k", "2"])
+    w, var = M.weights(b, [-1.0, -3.0, -5.0, -5.0], [-10.0, -10.0, -2.0, -4.0], step=150)   # reward temperature 1
+    # delta = log P - log R: (-9, -7) and (3, 1); centred (-1, 1) and (1, -1); weights 2 * c / k
+    assert w == pytest.approx([-1.0, 1.0, 1.0, -1.0]) and var == pytest.approx(1.0)
