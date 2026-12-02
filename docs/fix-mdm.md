@@ -51,6 +51,8 @@ Trajectory balance (TB) against GRPO on Dream-v0-Instruct-7B. Both runs share ev
 - Evaluations at steps 0, 50, 100 and 150: the greedy fix test with the training sampler at temperature 0 on the wrong and clean starts of the 60 GSM8K-SC test problems. The counts match the other trainers (`T.greedy_summary`): fix rate, right answers on clean starts, false alarms. There is no location test and no sampled evaluation, to save time.
 - State for `--resume` every 25 steps. A run that would pass its cap (7 hours) stops training, evaluates and saves.
 
+**Ceiling arm (`QUEUE_SET=mdm-check`).** GRPO on the answer check (1 for the right final answer, else 0) with every other setting of the pair, as run A's GRPO arm. It is not a likelihood method. It shows what this policy can learn about repairs when the reward names them, so the pair's result can be read against it: if even this arm learns few repairs, the limit is the model and the sampler, not the reward.
+
 Estimated time per step on the L4: about 35 seconds of sampling, 45 seconds of replay (128 states with gradients) and 5 seconds of scoring, so about 1.5 minutes. That makes about 4 hours per run with evaluations, and 8 to 10 hours for the pair. At $1.127 an hour that is about $10 to $11, and at most $18 under the 16-hour timer. The first steps' `t_step` and `gpu_peak_gb` in `log.jsonl` show the real figures.
 
 ## Launch

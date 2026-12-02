@@ -8,6 +8,8 @@ train the same LoRA adapter with the same settings. They differ only in the weig
 - grpo: REINFORCE with the group baseline, A = (log R - mean) / std within each start's group, as the GRPO arm of
   train/train_nar.py with --grpo-reward likelihood. Its log-probabilities are those of the sampler it optimises
   (at the sampling temperature).
+- grpo-check: GRPO on the answer check (1 for the right final answer, 0 otherwise), as run A's GRPO arm. Not a
+  likelihood method: a ceiling for what this policy can learn about repairs when the reward names them.
 - tb: trajectory balance, with log Z estimated per start as the group mean, as in train_nar.py's TB residuals. The
   loss is the group variance of delta = log P(x) - log R(x) / tau, with tau the reward temperature (1.1 falling to
   1.0 over 150 steps, as in the SDAR runs). Its gradient is (2 / K) * sum_k (delta_k - mean delta) * grad log P(x_k).
@@ -54,7 +56,8 @@ CJK = re.compile(r"[㐀-鿿豈-﫿]")
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--method", choices=["grpo", "tb"], required=True)
+    p.add_argument("--method", choices=["grpo", "tb", "grpo-check"], required=True,
+                   help="grpo-check: GRPO on the answer check (1 for the right final answer, else 0), a ceiling")
     p.add_argument("--policy", default=mdm.DREAM_REPO)
     p.add_argument("--policy-tokenizer", default=None)
     p.add_argument("--reward-model", default="Qwen/Qwen3-1.7B")
@@ -105,11 +108,13 @@ def reward_temp(a, step):
     return a.reward_temp_start + (a.reward_temp_end - a.reward_temp_start) * f
 
 
-def weights(a, log_r, log_p, step):
+def weights(a, log_r, log_p, step, right=None):
     """Per-answer weights w with loss = sum_k w_k * log P(x_k), for groups of a.k answers."""
     k = a.k
     r = torch.tensor(log_r, dtype=torch.float64).reshape(-1, k)
-    if a.method == "grpo":
+    if a.method == "grpo-check":
+        r = torch.tensor([float(x) for x in right], dtype=torch.float64).reshape(-1, k)
+    if a.method in ("grpo", "grpo-check"):
         adv = (r - r.mean(1, keepdim=True)) / (r.std(1, correction=0, keepdim=True) + 1e-4)
         return (-adv / k).reshape(-1).tolist(), None
     d = torch.tensor(log_p, dtype=torch.float64).reshape(-1, k) - r / reward_temp(a, step)
@@ -195,8 +200,8 @@ def train_step(a, task, step, rng):
     """Samples, scores and backpropagates one step's starts; returns the step's statistics."""
     m = task.m
     m.model.eval()
-    groups, log_r, log_p, stats = [], [], [], {"right_wrong": [], "right_clean": [], "doubt_clean": [], "tokens": [],
-                                               "ended": [], "cjk": []}
+    groups, log_r, log_p, right_all = [], [], [], []
+    stats = {"right_wrong": [], "right_clean": [], "doubt_clean": [], "tokens": [], "ended": [], "cjk": []}
     for item in task.starts.next(a.questions):
         prompt = task.prompt(item)
         d = mdm.sample(m, prompt, a.k, a.canvas, temperature=a.temperature, tokens_per_step=a.tokens_per_step,
@@ -218,6 +223,7 @@ def train_step(a, task, step, rng):
         log_r += lr
         log_p += list(path.logp1)
         right = [bool(scoring.reward(t, item["gold"])) for t, _, _ in texts]
+        right_all += right
         if item["kind"] == "wrong":
             stats["right_wrong"] += right
         else:
@@ -226,9 +232,9 @@ def train_step(a, task, step, rng):
         stats["tokens"] += [n for _, n, _ in texts]
         stats["ended"] += [e for _, _, e in texts]
         stats["cjk"] += [bool(CJK.search(t)) for t, _, _ in texts]
-    w, tb_var = weights(a, log_r, log_p, step)
+    w, tb_var = weights(a, log_r, log_p, step, right_all)
     m.model.train()
-    temp = a.temperature if a.method == "grpo" else 1.0
+    temp = 1.0 if a.method == "tb" else a.temperature
     n_groups = len(groups)
     for g, (item, prompt, path) in enumerate(groups):
         pairs = []

@@ -211,3 +211,10 @@ def test_grpo_and_tb_weights():
     w, var = M.weights(b, [-1.0, -3.0, -5.0, -5.0], [-10.0, -10.0, -2.0, -4.0], step=150)   # reward temperature 1
     # delta = log P - log R: (-9, -7) and (3, 1); centred (-1, 1) and (1, -1); weights 2 * c / k
     assert w == pytest.approx([-1.0, 1.0, 1.0, -1.0]) and var == pytest.approx(1.0)
+
+
+def test_grpo_check_weights_follow_the_answer_check():
+    M = _trainer()
+    a = M.parse_args(["--method", "grpo-check", "--k", "2"])
+    w, var = M.weights(a, [-9.0, -1.0, -5.0, -5.0], [0.0] * 4, step=1, right=[True, False, True, True])
+    assert var is None and w[0] < 0 < w[1] and w[2] == w[3] == 0.0      # the right answer gets the negative weight

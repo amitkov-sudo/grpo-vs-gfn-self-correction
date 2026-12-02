@@ -42,6 +42,7 @@
 #                     one likelihood reward, one sampler (MDM_CANVAS tokens, TPS per step, MDM_TEMP), MDM_NUDGE of each
 #                     group after " Wait", 150 steps of 4 starts with 4 answers, MDM_REPLAY steps per answer in the
 #                     gradient estimate, run 0, TB_MAX_HOURS and GRPO_MAX_HOURS per run.
+#   mdm-check         the ceiling arm for mdm-pair: GRPO on the answer check, every other setting the same.
 #                     The non-autoregressive queues install their own pinned libraries in .venv-nar (transformers 4.52)
 #                     and resume an unfinished run from its last saved state instead of step 0.
 # Phase 1, poison and attack run seed 0 and then seed 1. A finished run (outputs/<run>/adapter exists) is skipped,
@@ -171,8 +172,16 @@ case "$QUEUE_SET" in
         EXTRA=()
         SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-150}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
         PROMPTS=${PROMPTS:-4}; K=${K:-4}; MICRO_BATCH=${MICRO_BATCH_NAR:-4} ;;
+    mdm-check)
+        # The ceiling arm of docs/fix-mdm.md: GRPO on the answer check, every other setting as in mdm-pair.
+        TRAINER=train/train_mdm.py; NAR=1
+        SHARED="--reward-shots ${REWARD_SHOTS:-3} --exclude-reward-demos --wrong-kind misread-first --canvas ${MDM_CANVAS:-192} --tokens-per-step ${TPS:-8} --temperature ${MDM_TEMP:-1.0} --nudge ${MDM_NUDGE:-0} --replay-steps ${MDM_REPLAY:-8} --save-every 25 --resume"
+        QUEUE=("GRPO-check:$SHARED --method grpo-check --max-hours ${GRPO_MAX_HOURS:-7}")
+        EXTRA=()
+        SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-150}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
+        PROMPTS=${PROMPTS:-4}; K=${K:-4}; MICRO_BATCH=${MICRO_BATCH_NAR:-4} ;;
     *)
-        echo "QUEUE_SET must be phase1, poison, attack, subtb, nar-fix, nar-fix-pair, nar-arith, mdm-repair or mdm-pair"; exit 1 ;;
+        echo "QUEUE_SET must be phase1, poison, attack, subtb, nar-fix, nar-fix-pair, nar-arith, mdm-repair, mdm-pair or mdm-check"; exit 1 ;;
 esac
 SEEDS=${SEEDS:-"0 1"}; STEPS=${STEPS:-60}; EVAL_EVERY=${EVAL_EVERY:-20}; EVAL_SAMPLES=${EVAL_SAMPLES:-8}
 if [ -n "$PROMPTS" ]; then EXTRA+=(--prompts "$PROMPTS"); fi
@@ -333,7 +342,7 @@ case "${1:-}" in
         if [ -n "$NAR" ]; then
             "$RUN_PY" -m pytest -q tests/test_nar.py tests/test_arith.py tests/test_mdm.py
             case "$QUEUE_SET" in
-                mdm-pair) smoke=(train/train_mdm.py --smoke --method tb --nudge 0.5 --run smoke-mdm-train) ;;
+                mdm-pair|mdm-check) smoke=(train/train_mdm.py --smoke --method tb --nudge 0.5 --run smoke-mdm-train) ;;
                 mdm-*) smoke=(eval/repair_test_mdm.py --smoke --run smoke-mdm) ;;
                 nar-fix*) smoke=(train/train_nar.py --smoke --task fix) ;;
                 *) smoke=(train/train_nar.py --smoke --task arith) ;;
