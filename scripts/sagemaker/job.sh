@@ -92,7 +92,8 @@ log "code at $(git rev-parse HEAD)"
 SYNC_PID=$!
 
 export PYTHON="$PY" QUEUE_SET STEPS EVAL_EVERY PROMPTS K REWARD_SHOTS SEEDS EVAL_SAMPLES LOCATION_N GEN_BATCH \
-    MICRO_BATCH SUBTB_MAX_HOURS GRPO_MAX_HOURS EXTRA_ARGS RUN_PREFIX SMOKE TPS EVAL_N MICRO_BATCH_NAR ARITH_MAX_HOURS
+    MICRO_BATCH SUBTB_MAX_HOURS GRPO_MAX_HOURS EXTRA_ARGS RUN_PREFIX SMOKE TPS EVAL_N MICRO_BATCH_NAR ARITH_MAX_HOURS \
+    REPAIR_TEST REPAIR_K REPAIR_N
 mkdir -p outputs
 rm -f outputs/*queue.pid          # a pid file from an earlier start can name an unrelated process after a reboot
 if ! timeout 5400 bash scripts/a100_phase1.sh start; then

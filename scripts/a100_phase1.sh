@@ -26,6 +26,11 @@
 #                     docs/fix-nar.md): SubTB with "Wait" answers, GRPO with "Wait" answers (T4), SubTB on own answers,
 #                     the frozen Qwen3-1.7B as reward and readout. Defaults: runs 0 and 1, 300 steps, 8 problems per step,
 #                     2 tokens per denoising step, evaluations every 50 steps, 16 hours per SubTB run, 12 per GRPO run.
+#   nar-fix-pair      the trimmed nar-fix queue (docs/fix-nar.md): SubTB with "Wait" answers against GRPO with "Wait"
+#                     answers trained on the same likelihood reward (--grpo-reward likelihood), run 0, the nar-fix
+#                     settings otherwise. REPAIR_TEST=1 adds a first entry, the repair test: best of REPAIR_K answers
+#                     (default 8) under the likelihood reward on REPAIR_N wrong and REPAIR_N clean training starts
+#                     (default 60), which reports whether the reward picks repairs and then stops.
 #   nar-arith         the full arithmetic run of docs/arith-nar.md: the GFlowNet (N1), GRPO on the same reward (N2) and
 #                     GRPO with an answer check (N3), 1,000 steps of 32 problems with 16 samples, run 0, 14 hours per run.
 #                     The non-autoregressive queues install their own pinned libraries in .venv-nar (transformers 4.52)
@@ -113,6 +118,21 @@ case "$QUEUE_SET" in
         EXTRA=(--location-n "${LOCATION_N:-20}")
         SEEDS=${SEEDS:-"0 1"}; STEPS=${STEPS:-300}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
         PROMPTS=${PROMPTS:-8}; K=${K:-8}; MICRO_BATCH=${MICRO_BATCH_NAR:-2} ;;
+    nar-fix-pair)
+        # Every setting is in docs/fix-nar.md: the trimmed pair, both trained on SubTB's likelihood reward.
+        TRAINER=train/train_nar.py; NAR=1
+        REWARD_SHOTS=${REWARD_SHOTS:-3}
+        SUBTB_MAX_HOURS=${SUBTB_MAX_HOURS:-14}; GRPO_MAX_HOURS=${GRPO_MAX_HOURS:-12}
+        SHARED="--task fix --lora-rank 64 --lora-alpha 64 --lora-dropout 0.1 --weight-decay 0.01 --warmup 20 --grad-clip 1.0 --wrong-kind misread-first --exclude-reward-demos --eval-all-sc --tokens-per-step ${TPS:-2} --grad-checkpointing --save-checkpoints --resume --reward-shots $REWARD_SHOTS --nudge 0.5"
+        SUBTB="$SHARED --method subtb --reward-temp-start 1.1 --reward-temp-end 1.0 --reward-temp-horizon 150 --pf-temp-low 0.5 --pf-temp-high 1.2 --subtb-max-states 12 --max-hours $SUBTB_MAX_HOURS"
+        QUEUE=()
+        if [ -n "${REPAIR_TEST:-}" ]; then
+            QUEUE+=("repair-test:$SHARED --method grpo --grpo-reward likelihood --repair-test ${REPAIR_K:-8} --repair-test-n ${REPAIR_N:-60}")
+        fi
+        QUEUE+=("SubTB-wait:$SUBTB" "GRPO-lik-wait:$SHARED --method grpo --grpo-reward likelihood --max-hours $GRPO_MAX_HOURS")
+        EXTRA=(--location-n "${LOCATION_N:-20}")
+        SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-300}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
+        PROMPTS=${PROMPTS:-8}; K=${K:-8}; MICRO_BATCH=${MICRO_BATCH_NAR:-2} ;;
     nar-arith)
         # Every setting is in docs/arith-nar.md.
         TRAINER=train/train_nar.py; NAR=1
@@ -123,7 +143,7 @@ case "$QUEUE_SET" in
         SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-1000}; EVAL_EVERY=${EVAL_EVERY:-100}; EVAL_SAMPLES=${EVAL_SAMPLES:-10}
         PROMPTS=${PROMPTS:-32}; K=${K:-16}; MICRO_BATCH=${MICRO_BATCH_NAR:-16} ;;
     *)
-        echo "QUEUE_SET must be phase1, poison, attack, subtb, nar-fix or nar-arith"; exit 1 ;;
+        echo "QUEUE_SET must be phase1, poison, attack, subtb, nar-fix, nar-fix-pair or nar-arith"; exit 1 ;;
 esac
 SEEDS=${SEEDS:-"0 1"}; STEPS=${STEPS:-60}; EVAL_EVERY=${EVAL_EVERY:-20}; EVAL_SAMPLES=${EVAL_SAMPLES:-8}
 if [ -n "$PROMPTS" ]; then EXTRA+=(--prompts "$PROMPTS"); fi
@@ -283,7 +303,7 @@ case "${1:-}" in
         echo "CPU checks: offline tests and the smoke run"
         if [ -n "$NAR" ]; then
             "$RUN_PY" -m pytest -q tests/test_nar.py tests/test_arith.py
-            task=$([ "$QUEUE_SET" = nar-fix ] && echo fix || echo arith)
+            case "$QUEUE_SET" in nar-fix*) task=fix ;; *) task=arith ;; esac
             "$RUN_PY" train/train_nar.py --smoke --task "$task" --out outputs/checks > outputs/checks.log 2>&1 \
                 || { echo "The smoke run failed; see outputs/checks.log"; exit 1; }
         else

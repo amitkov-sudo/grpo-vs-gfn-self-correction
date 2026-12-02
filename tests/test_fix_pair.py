@@ -1,0 +1,54 @@
+"""The trimmed fix pair: GRPO on the likelihood reward and the repair test's summary (train/train_nar.py)."""
+import importlib.util
+import os
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_spec = importlib.util.spec_from_file_location("train_nar", os.path.join(ROOT, "train", "train_nar.py"))
+N = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(N)
+
+
+def test_grpo_reward_likelihood_only_for_grpo_on_the_fix_task():
+    a = N.parse_args(["--task", "fix", "--method", "grpo", "--grpo-reward", "likelihood", "--nudge", "0.5"])
+    assert a.grpo_reward == "likelihood"
+    for bad in (["--task", "fix", "--method", "subtb", "--grpo-reward", "likelihood"],
+                ["--task", "arith", "--method", "grpo", "--grpo-reward", "likelihood"]):
+        with pytest.raises(SystemExit):
+            N.parse_args(bad)
+    with pytest.raises(SystemExit):
+        N.parse_args(["--task", "arith", "--repair-test", "8"])
+
+
+def _row(kind, right, nudged, log_r, doubt=None):
+    pick = max(range(len(log_r)), key=log_r.__getitem__)
+    return {"kind": kind, "right": right, "nudged": nudged, "log_r": log_r, "pick": pick,
+            "doubt": doubt or [False] * len(right)}
+
+
+def test_repair_test_counts_picks_against_a_random_answer():
+    rows = []
+    for _ in range(10):      # the reward picks the nudged repair: 1 right answer of 4, chosen every time
+        rows.append(_row("wrong", [False, False, True, False], [False, False, True, True], [-5.0, -6.0, -1.0, -9.0],
+                         doubt=[False, False, True, True]))
+    for _ in range(10):      # clean starts: the reward picks an own right answer
+        rows.append(_row("clean", [True, True, False, True], [False, False, True, True], [-2.0, -3.0, -8.0, -9.0],
+                         doubt=[False, False, True, True]))
+    s = N.summarize_repair_test(rows)
+    assert s["wrong"]["pick_right"] == 10 and s["wrong"]["random_pick_right"] == 2.5
+    assert s["wrong"]["pick_nudged"] == 10 and s["wrong"]["pick_opens_with_doubt"] == 10
+    assert s["clean"]["pick_right"] == 10 and s["clean"]["pick_opens_with_doubt"] == 0
+    # wrong rows: 3 of 3 right-over-wrong pairs ranked right; clean rows: the right answer at -9 sits below the
+    # wrong one at -8, so 2 of 3. In all, 50 of 60 pairs.
+    assert s["log_r_ranks_right_over_wrong"] == 0.833
+    assert s["passes"] is True
+
+
+def test_repair_test_fails_when_the_reward_avoids_repairs():
+    rows = [_row("wrong", [False, True, False, False], [False, False, True, True], [-1.0, -2.0, -20.0, -21.0])
+            for _ in range(60)]
+    s = N.summarize_repair_test(rows)
+    assert s["wrong"]["pick_right"] == 0 and s["wrong"]["random_pick_right"] == 15.0
+    assert s["nudged_minus_own_log_r"] == -19.0
+    assert s["passes"] is False

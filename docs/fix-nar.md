@@ -67,3 +67,33 @@ The rehearsal measures the step times. The estimates below come from the left-to
 Six runs come to about 66 hours, about $75 at $1.127 an hour. The run caps (14, 11 and 14 hours) and the
 80-hour machine timer bound one start at $90. On AWS's free plan the account closes when the credit runs out, so check
 the credit left before each start.
+
+## The trimmed pair (from 1 December 2026)
+
+Run A trained GRPO on the answer check and SubTB on the likelihood reward, so its gap between the two mixes the method
+with the reward. Run A's diagnostics also predict that the full queue above would repeat run A under the new decoder:
+under the likelihood reward a forced " Wait" costs about 21 nats, and the full reward ranks a right answer above a wrong
+one in only 66 to 67% of pairs. The queue `QUEUE_SET=nar-fix-pair` replaces it with two runs on the same reward.
+
+| Run | Method | Reward |
+|---|---|---|
+| SubTB-wait | modified sub-trajectory balance, half the answers after " Wait" | log p(Z \| X) + log p(Y \| X, Z) from the frozen Qwen3-1.7B with three worked examples |
+| GRPO-lik-wait | GRPO, half the answers after " Wait" (`--grpo-reward likelihood`) | the same log reward, turned into group-normalised advantages |
+
+Every other setting matches the full queue: run 0, 300 steps of 8 starts with 8 answers each, 2 tokens per denoising
+step, evaluations every 50 steps, and caps of 14 hours for SubTB and 12 for GRPO. The comparison is within the pair; the
+pair does not repeat run A's evaluation schedule or its line-end balance points.
+
+**The repair test.** Before either run trains, `--repair-test 8` samples 8 answers for each of 60 wrong and 60 clean
+training starts with the training mix (4 own answers at temperature 1, 4 after " Wait"), scores them with the
+likelihood reward and keeps the highest-scoring one. A method that matches or maximises this reward can only learn to
+repair wrong starts if such picks repair them more often than a random answer does. The test passes when the picks
+repair at least 6 of the 60 wrong starts and more of them than a random answer would. It also reports the picks' false
+alarms on clean starts, how often log R ranks a right answer above a wrong one, and the mean log R of nudged answers
+minus own answers. It writes `repair_test.jsonl` and stops.
+
+**Launch.**
+1. `bash scripts/sagemaker/launch.sh next scripts/sagemaker/queue-nar-fix-pair-check.env` runs the repair test, then 2
+   steps of each run with small tests: about 1 to 1.5 hours and $1 to $2. `status` prints the repair test's counts.
+2. If the test passes and both runs train, `bash scripts/sagemaker/launch.sh next scripts/sagemaker/queue-nar-fix-pair.env`
+   starts the pair: about 22 hours and $26 (estimate), bounded at $34 by the 30-hour machine timer.

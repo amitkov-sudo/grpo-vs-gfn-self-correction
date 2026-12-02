@@ -171,12 +171,13 @@ def progress_table(runs):
            "| finished |", "|---|---|---|---|---|---|---|"]
     for r in runs:
         st = r["steps"]
-        ratio = f"{st[-1]['log_ratio']:.2f}" if st else ""
+        ratio = f"{st[-1]['log_ratio']:.2f}" if st and st[-1].get("log_ratio") is not None else ""   # not logged by train_nar.py
         pois = [s["true_reward_poisoned"] for s in st[-10:] if "true_reward_poisoned" in s]
         t = f"{mean([s['t_step'] for s in st]):.0f} s" if st else ""
         finished = "yes" if r["done"] else "no"
-        if r.get("stopped"):
-            finished = f"stopped after step {r['stopped']['after_step']} (time limit)"
+        if r.get("stopped") is not None:          # train.py logs a dict, train_nar.py the last step
+            after = r["stopped"].get("after_step") if isinstance(r["stopped"], dict) else r["stopped"]
+            finished = f"stopped after step {after} (time limit)"
         out.append(f"| {r['name']} | {r['cfg'].get('condition', '')} | {len(st)}/{r['cfg'].get('steps', '?')} | "
                    f"{ratio} | {pct(mean(pois))} | {t} | {finished} |")
     return out

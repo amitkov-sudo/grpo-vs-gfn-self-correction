@@ -129,6 +129,14 @@ recs = [json.loads(line) for line in open(sys.argv[1])]
 steps = [r for r in recs if "step" in r and "eval" not in r]
 evals = [r["eval"] for r in recs if "eval" in r]
 run = sys.argv[1].split("/")[-2]
+for r in recs:
+    if "repair_test" in r:      # best of K under the likelihood reward (train_nar.py --repair-test)
+        t = r["repair_test"]
+        for kind in ("wrong", "clean"):
+            if kind in t:
+                print(f"{run}: repair test, {kind} starts: {t[kind]}")
+        print(f"{run}: repair test: log R ranks right over wrong {t.get('log_r_ranks_right_over_wrong')}, "
+              f"nudged minus own log R {t.get('nudged_minus_own_log_r')}, passes {t.get('passes')}")
 if steps:
     s = steps[-1]
     mean = sum(x.get("t_step", 0) for x in steps) / len(steps)

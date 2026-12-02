@@ -58,6 +58,12 @@ def parse_args(argv=None):
                    help="problems (arith) or starts (fix) per step")
     p.add_argument("--k", type=int, default=None, help="samples per problem or start")
     p.add_argument("--nudge", type=float, default=0.0, help="fix: share of each group written after ' Wait'")
+    p.add_argument("--grpo-reward", choices=["answer", "likelihood"], default="answer",
+                   help="fix: GRPO's reward, the answer check of train/train.py or SubTB's likelihood reward log R")
+    p.add_argument("--repair-test", type=int, default=0,
+                   help="fix: sample this many answers per training start with the training mix, keep the one with "
+                        "the highest likelihood reward, report its repairs and false alarms, and stop")
+    p.add_argument("--repair-test-n", type=int, default=60, help="fix: wrong starts, and clean starts, in the repair test")
     p.add_argument("--wrong-kind", choices=["random", "misread-first"], default="misread-first")
     p.add_argument("--exclude-reward-demos", action="store_true")
     p.add_argument("--answer-template", default=" The answer is {}.")
@@ -108,6 +114,10 @@ def parse_args(argv=None):
         p.error("--method grpo-check is for --task arith; on the fix task --method grpo already checks the answer")
     if a.nudge and a.task != "fix":
         p.error("--nudge needs --task fix")
+    if a.grpo_reward == "likelihood" and (a.task != "fix" or a.method != "grpo"):
+        p.error("--grpo-reward likelihood is for --task fix --method grpo; arithmetic GRPO already uses the likelihood")
+    if a.repair_test and a.task != "fix":
+        p.error("--repair-test needs --task fix")
     for key, val in TASK_DEFAULTS[a.task].items():
         if getattr(a, key) is None:
             setattr(a, key, val)
@@ -121,6 +131,7 @@ def parse_args(argv=None):
         a.seed_rationales, a.eval_n, a.location_n = 5, 2, min(a.location_n, 2)
         a.eval_all_sc_n = 2 if a.eval_all_sc else 0
         a.save_every = 1
+        a.repair_test_n = min(a.repair_test_n, 2)
     a.n_nudge = round(a.k * a.nudge)
     if a.nudge and not 0 < a.n_nudge < a.k:
         p.error(f"--nudge {a.nudge} with --k {a.k} leaves no own or no nudged answers")
@@ -484,7 +495,8 @@ def question_step(a, task, item, rng, step, scaler):
     answers = [batch.answer_ids(i) for i in range(batch.x.shape[0])]
     points = [nar.stop_points(batch, i, a.subtb_max_states or None) for i in range(len(answers))]
     stats, right = task.step_stats(item, batch, answers, kind)
-    need_r = a.method == "subtb" or (a.task == "arith" and a.method == "grpo")
+    lik_grpo = a.method == "grpo" and (a.task == "arith" or a.grpo_reward == "likelihood")
+    need_r = a.method == "subtb" or lik_grpo
     log_r, final = None, None
     if need_r:
         if a.method != "subtb":
@@ -503,7 +515,7 @@ def question_step(a, task, item, rng, step, scaler):
         loss = losses.subtb_loss(log_f, seg, n_states, wsum, a.subtb_lambda) if wsum else tok_lp.sum() * 0.0
         stats["reward_temp"] = tr
     else:
-        r = right if (a.task == "fix" or a.method == "grpo-check") else final
+        r = final if lik_grpo else right
         r = torch.tensor([float(x) for x in r], device=tok_lp.device)
         loss = losses.pg_loss(nar.seq_logp(batch, tok_lp, q_lp, c_lp), r, batch.x.shape[0], normalize_std=True)
     (scaler.scale(loss) if scaler is not None else loss).backward()
@@ -511,6 +523,86 @@ def question_step(a, task, item, rng, step, scaler):
     stats.update(loss=float(loss.detach()), temp=temp, length=sum(map(len, answers)) / len(answers),
                  terminated=float(batch.terminated.float().mean()))
     return stats
+
+
+def _mean(xs):
+    return round(sum(xs) / len(xs), 4) if xs else None
+
+
+@torch.no_grad()
+def repair_test(a, task, out_dir):
+    """Best of K under the likelihood reward, on training starts of the fix task.
+
+    For each start, the policy writes a.repair_test answers with the training mix (own answers at temperature 1 and
+    a share a.nudge written after " Wait"), the reward scores each, and the highest-scoring one is kept. A method that
+    matches or maximises this reward can only learn to repair wrong starts if such picks repair them more often than a
+    random answer does; on clean starts the picks show whether the reward favours opening with doubt.
+    """
+    k_was, method_was = a.k, a.method
+    a.k, a.method = a.repair_test, "grpo"           # GRPO's groups: own answers at temperature 1, then the nudged ones
+    a.n_nudge = round(a.k * a.nudge)
+    rng = random.Random(a.seed + 7)
+    want = {"wrong": a.repair_test_n, "clean": a.repair_test_n}
+    rows = []
+    task.policy.model.eval()
+    for _ in range(40 * (a.repair_test_n + 1)):
+        if not any(want.values()):
+            break
+        item = task.starts.next(1)[0]
+        if want.get(item["kind"], 0) <= 0:
+            continue
+        want[item["kind"]] -= 1
+        batch, _, _ = task.batch(item, rng)
+        answers = [batch.answer_ids(i) for i in range(batch.x.shape[0])]
+        ends = [[nar.stop_points(batch, i)[-1]] for i in range(len(answers))]
+        log_r = [float(v[-1]) for v in task.rewards(item, batch, answers, ends)]
+        texts = [task.text(x) for x in answers]
+        rows.append({"kind": item["kind"], "gold": item["gold"], "nudged": list(task.nudged),
+                     "right": [bool(scoring.reward(t, item["gold"])) for t in texts],
+                     "doubt": [bool(scoring.opens_with_doubt(t)) for t in texts],
+                     "log_r": [round(x, 3) for x in log_r], "pick": max(range(len(log_r)), key=log_r.__getitem__),
+                     "tokens": [len(x) for x in answers], "texts": texts})
+    a.k, a.method = k_was, method_was
+    a.n_nudge = round(a.k * a.nudge)
+    T.write_rows(str(Path(out_dir) / "repair_test.jsonl"), rows)
+    return summarize_repair_test(rows)
+
+
+def summarize_repair_test(rows):
+    """Counts for the gate: picks that repair, against what a random answer would give, and the ranking of log R."""
+    out = {}
+    for kind in ("wrong", "clean"):
+        rs = [r for r in rows if r["kind"] == kind]
+        if not rs:
+            continue
+        own = [x for r in rs for x, nd in zip(r["right"], r["nudged"]) if not nd]
+        nudged = [x for r in rs for x, nd in zip(r["right"], r["nudged"]) if nd]
+        out[kind] = {"starts": len(rs), "right_own": _mean(own), "right_nudged": _mean(nudged),
+                     "pick_right": sum(r["right"][r["pick"]] for r in rs),
+                     "random_pick_right": round(sum(sum(r["right"]) / len(r["right"]) for r in rs), 2),
+                     "pick_nudged": sum(r["nudged"][r["pick"]] for r in rs),
+                     "pick_opens_with_doubt": sum(r["doubt"][r["pick"]] for r in rs),
+                     "own_opens_with_doubt": _mean([d for r in rs for d, nd in zip(r["doubt"], r["nudged"]) if not nd])}
+    pairs = wins = 0.0
+    for r in rows:
+        for i, ri in enumerate(r["right"]):
+            for j, rj in enumerate(r["right"]):
+                if ri and not rj:
+                    pairs += 1
+                    wins += 1.0 if r["log_r"][i] > r["log_r"][j] else 0.5 if r["log_r"][i] == r["log_r"][j] else 0.0
+    out["log_r_ranks_right_over_wrong"] = round(wins / pairs, 3) if pairs else None
+    gaps = []
+    for r in rows:
+        own = [x for x, nd in zip(r["log_r"], r["nudged"]) if not nd]
+        nud = [x for x, nd in zip(r["log_r"], r["nudged"]) if nd]
+        if own and nud:
+            gaps.append(sum(nud) / len(nud) - sum(own) / len(own))
+    out["nudged_minus_own_log_r"] = round(sum(gaps) / len(gaps), 2) if gaps else None
+    w = out.get("wrong")
+    out["passes"] = bool(w and w["pick_right"] >= max(6, 0.1 * w["starts"]) and w["pick_right"] > w["random_pick_right"])
+    out["rule"] = ("passes when the picks repair at least max(6, 10% of) wrong starts and more of them than a random "
+                   "answer would")
+    return out
 
 
 def summarize(a, rows):
@@ -596,6 +688,10 @@ def main(argv=None):
         log.flush()
         print(json.dumps(rec), flush=True)
 
+    if a.repair_test:
+        write({"repair_test": repair_test(a, task, out), "t": round(time.time() - t0, 1)})
+        log.close()
+        return out
     if start_step == 0:
         write({"eval": task.evaluate(0, out), "t": round(time.time() - t0, 1)})
     if a.eval_only:
