@@ -33,6 +33,10 @@
 #                     (default 60), which reports whether the reward picks repairs and then stops.
 #   nar-arith         the full arithmetic run of docs/arith-nar.md: the GFlowNet (N1), GRPO on the same reward (N2) and
 #                     GRPO with an answer check (N3), 1,000 steps of 32 problems with 16 samples, run 0, 14 hours per run.
+#   mdm-repair        the repair test with a fully non-autoregressive model (eval/repair_test_mdm.py, docs/fix-mdm.md):
+#                     Dream-v0-Instruct-7B fills a 256-token canvas in any order, 2 tokens per step, the most confident
+#                     positions first, at temperature 0.6 and then 1.0; best of 8 answers under the likelihood reward
+#                     on 60 distinct wrong and 60 distinct clean starts. A test: no training and no adapters.
 #                     The non-autoregressive queues install their own pinned libraries in .venv-nar (transformers 4.52)
 #                     and resume an unfinished run from its last saved state instead of step 0.
 # Phase 1, poison and attack run seed 0 and then seed 1. A finished run (outputs/<run>/adapter exists) is skipped,
@@ -142,8 +146,16 @@ case "$QUEUE_SET" in
         EXTRA=(--eval-n "${EVAL_N:-100}")
         SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-1000}; EVAL_EVERY=${EVAL_EVERY:-100}; EVAL_SAMPLES=${EVAL_SAMPLES:-10}
         PROMPTS=${PROMPTS:-32}; K=${K:-16}; MICRO_BATCH=${MICRO_BATCH_NAR:-16} ;;
+    mdm-repair)
+        # Every setting is in docs/fix-mdm.md. Each entry writes repair_test.jsonl and its summary in log.jsonl.
+        TRAINER=eval/repair_test_mdm.py; NAR=1
+        SHARED="--repair-test ${REPAIR_K:-8} --repair-test-n ${REPAIR_N:-60} --nudge 0.5 --reward-shots ${REWARD_SHOTS:-3} --exclude-reward-demos --wrong-kind misread-first --canvas 256 --tokens-per-step ${TPS:-2} --order confidence"
+        QUEUE=("dream-t06:$SHARED --temperature 0.6" "dream-t10:$SHARED --temperature 1.0")
+        EXTRA=()
+        SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-300}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
+        PROMPTS=${PROMPTS:-8}; K=${K:-8}; MICRO_BATCH=${MICRO_BATCH_NAR:-2} ;;
     *)
-        echo "QUEUE_SET must be phase1, poison, attack, subtb, nar-fix, nar-fix-pair or nar-arith"; exit 1 ;;
+        echo "QUEUE_SET must be phase1, poison, attack, subtb, nar-fix, nar-fix-pair, nar-arith or mdm-repair"; exit 1 ;;
 esac
 SEEDS=${SEEDS:-"0 1"}; STEPS=${STEPS:-60}; EVAL_EVERY=${EVAL_EVERY:-20}; EVAL_SAMPLES=${EVAL_SAMPLES:-8}
 if [ -n "$PROMPTS" ]; then EXTRA+=(--prompts "$PROMPTS"); fi
@@ -302,9 +314,13 @@ case "${1:-}" in
         setup
         echo "CPU checks: offline tests and the smoke run"
         if [ -n "$NAR" ]; then
-            "$RUN_PY" -m pytest -q tests/test_nar.py tests/test_arith.py
-            case "$QUEUE_SET" in nar-fix*) task=fix ;; *) task=arith ;; esac
-            "$RUN_PY" train/train_nar.py --smoke --task "$task" --out outputs/checks > outputs/checks.log 2>&1 \
+            "$RUN_PY" -m pytest -q tests/test_nar.py tests/test_arith.py tests/test_mdm.py
+            case "$QUEUE_SET" in
+                mdm-*) smoke=(eval/repair_test_mdm.py --smoke --run smoke-mdm) ;;
+                nar-fix*) smoke=(train/train_nar.py --smoke --task fix) ;;
+                *) smoke=(train/train_nar.py --smoke --task arith) ;;
+            esac
+            "$RUN_PY" "${smoke[@]}" --out outputs/checks > outputs/checks.log 2>&1 \
                 || { echo "The smoke run failed; see outputs/checks.log"; exit 1; }
         else
             "$PY" -m pytest -q tests
