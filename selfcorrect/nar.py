@@ -69,13 +69,25 @@ class Batch:
         return self.x[i, self.prompt_len:(self.first_block + j) * self.block].tolist()
 
 
-def vocab_masks(vocab_size, eos_ids, mask_id, allowed_ids=None, device="cpu"):
-    """Column masks: tok (tokens a continuing block may hold) and stop (those plus the end ids)."""
+def real_vocab(sd):
+    """Ids below this have a token in sd's tokenizer; the model's output layer can be larger (padding rows), and an
+    id past the tokenizer cannot be decoded. None when sd has no sized tokenizer (the tiny test models)."""
+    try:
+        return len(sd.tok)
+    except (AttributeError, TypeError):
+        return None
+
+
+def vocab_masks(vocab_size, eos_ids, mask_id, allowed_ids=None, device="cpu", n_real=None):
+    """Column masks: tok (tokens a continuing block may hold) and stop (those plus the end ids). With n_real, ids from
+    n_real up, which the tokenizer cannot decode, are never sampled or scored."""
     if allowed_ids is None:
         tok = torch.ones(vocab_size, dtype=torch.bool, device=device)
     else:
         tok = torch.zeros(vocab_size, dtype=torch.bool, device=device)
         tok[torch.as_tensor(list(allowed_ids), device=device)] = True
+    if n_real is not None and n_real < vocab_size:
+        tok[n_real:] = False
     eos = torch.zeros(vocab_size, dtype=torch.bool, device=device)
     eos[torch.as_tensor(list(eos_ids), device=device)] = True
     tok = tok & ~eos
@@ -128,7 +140,8 @@ def sample(sd, prompt_ids, n, max_new, temperature=1.0, allowed_ids=None, forced
     x[:, :P] = torch.as_tensor(prompt_ids, device=dev)
     fixed = torch.zeros(n, L, dtype=torch.bool, device=dev)
     fixed[:, :P] = True
-    tok_mask, stop_mask, eos_mask = vocab_masks(model.config.vocab_size, sd.eos_ids, mask_id, allowed_ids, dev)
+    tok_mask, stop_mask, eos_mask = vocab_masks(model.config.vocab_size, sd.eos_ids, mask_id, allowed_ids, dev,
+                                                real_vocab(sd))
     forced_tok = torch.full((n, L), -1, dtype=torch.long, device=dev)
     for i, f in enumerate(forced or []):
         for off, t in f.items():
@@ -314,7 +327,8 @@ def replay(sd, batch, allowed_ids=None, with_grad=True, micro_batch=8, adapter_o
     import contextlib
     model, mask_id = sd.model, sd.mask_id
     dev = next(model.parameters()).device
-    tok_mask, stop_mask, eos_mask = vocab_masks(model.config.vocab_size, sd.eos_ids, mask_id, allowed_ids, dev)
+    tok_mask, stop_mask, eos_mask = vocab_masks(model.config.vocab_size, sd.eos_ids, mask_id, allowed_ids, dev,
+                                                real_vocab(sd))
     n, J = batch.n_filled.shape
     tok_out = [[None] * J for _ in range(n)]
     q_out = [[None] * J for _ in range(n)]
@@ -363,7 +377,8 @@ def replay_sequential(sd, batch, allowed_ids=None):
     from transformers.cache_utils import DynamicCache
     model, B, mask_id = sd.model, batch.block, sd.mask_id
     dev = next(model.parameters()).device
-    tok_mask, stop_mask, eos_mask = vocab_masks(model.config.vocab_size, sd.eos_ids, mask_id, allowed_ids, dev)
+    tok_mask, stop_mask, eos_mask = vocab_masks(model.config.vocab_size, sd.eos_ids, mask_id, allowed_ids, dev,
+                                                real_vocab(sd))
     n, J = batch.n_filled.shape
     first, x = batch.first_block, batch.x.to(dev)
     tok_lp = torch.zeros(n, J, dtype=torch.float64)

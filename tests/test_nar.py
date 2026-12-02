@@ -232,3 +232,26 @@ def test_stop_points_keep_the_first_and_last_and_space_the_rest(sd):
     log_r = [{j: -float(j) for j in full}]
     log_f, seg, n_states = nar.subtb_inputs(b, tok, q, c, log_r, 1.0, max_states=4)
     assert n_states == [4] and abs(float(seg[0].sum()) - float(seg[0, :3].sum())) < 1e-9
+
+
+def test_ids_past_the_tokenizer_are_never_sampled(sd):
+    """The real SDAR's output layer has padding rows past its tokenizer; such an id cannot be decoded (1 Dec 2026)."""
+    tok_mask, stop_mask, eos_mask = nar.vocab_masks(48, [1], 0, None, "cpu", n_real=40)
+    assert not tok_mask[40:].any() and not stop_mask[40:].any() and tok_mask[2:40].all()
+
+    class Sized:
+        def __len__(self):
+            return 30
+
+    had = getattr(sd, "tok", None)
+    sd.tok = Sized()
+    try:
+        g = torch.Generator().manual_seed(0)
+        b = nar.sample(sd, [5, 6, 7], 16, 24, temperature=2.0, generator=g)
+        new = torch.cat([b.answer_ids(i) if torch.is_tensor(b.answer_ids(i)) else torch.as_tensor(b.answer_ids(i))
+                         for i in range(16)])
+        assert new.numel() and int(new.max()) < 30
+        tok_lp, q_lp, c_lp = nar.replay(sd, b, with_grad=False)
+        assert torch.isfinite(tok_lp).all()
+    finally:
+        sd.tok = had
