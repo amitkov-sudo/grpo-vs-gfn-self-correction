@@ -61,8 +61,11 @@ def reward_prompt(train, k=3):
 
 def parse_answer(text, query=""):
     """extract_answer of the official code, applied to the question followed by the working: the integer after the
-    last "=", else the last word as an integer, else -1. The paper scores the majority vote of these over 10 samples."""
-    s = (query + " " + text) if query else text
+    last "=", else the last word as an integer, else -1. The paper scores the majority vote of these over 10 samples.
+
+    One addition: trailing spaces, commas and full stops are removed first. SDAR stops only at the end of a block of
+    4 tokens, so a working can end in filler such as "= -6, ," that the official rule reads as -1."""
+    s = ((query + " " + text) if query else text).rstrip(" ,.\n")
     try:
         try:
             return int(s.split("=")[-1].strip().strip("."))

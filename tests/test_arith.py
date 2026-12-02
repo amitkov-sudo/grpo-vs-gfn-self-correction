@@ -31,6 +31,9 @@ def test_reward_prompt_matches_the_official_format():
     ("-6", -6),                      # no "=": the last word, as the official code falls back to
     ("6 - 0 = 6, 6 - 4", 4),         # after the last "=" sits "6, 6 - 4", so the last word counts
     ("", -1),
+    ("2 - 8 = -6, ,", -6),           # block filler after the result: stripped before the official rule
+    ("-6 , .", -6),
+    ("2 - 8 = -6, 1", 1),            # a digit as filler stays a wrong answer
 ])
 def test_parse_answer_follows_the_official_extract_answer(text, want):
     assert arith.parse_answer(text, "Question: 6 - 0 - 4 - 8 = ? Answer:") == want

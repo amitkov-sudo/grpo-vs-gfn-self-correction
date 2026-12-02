@@ -31,7 +31,7 @@ This study asks whether that advantage holds against GRPO when a regular languag
 | Replay buffer | 50 per problem, seeded with the 50 worked problems, near-duplicates merged by edit distance | the same (Table 4 uses 50 seeds; the released config's `num_train` is 10) |
 | Samples per problem, problems per step, steps | 16, 32, 1,000 (pilot: 16, 8, 300) | 16, 32, 1,000 |
 | Answer length | up to 48 tokens in training, 64 at evaluation | 5 to 18 tokens with the calculator |
-| Evaluation | majority vote over 10 samples at temperature 0.1, the official `extract_answer` | the same |
+| Evaluation | majority vote over 10 samples at temperature 0.1, the official `extract_answer` after trailing spaces, commas and full stops are removed | majority vote, the official `extract_answer` |
 | Test problems | the released 3-, 4- and 5-number test files without the problems that also appear in training | the released files |
 
 ## Differences from the paper, and why
@@ -53,6 +53,9 @@ This study asks whether that advantage holds against GRPO when a regular languag
 6. **Test overlap.** The released test files share 15 and 6 problems with the worked problems, and 85 and 50 with the
    answer-only problems, at 3 and 4 numbers. Those problems are dropped from the tests.
 7. **Precision.** A T4 has no bf16, so both models run in fp16, and the LoRA weights stay in fp32 with loss scaling.
+8. **Reading the answer.** SDAR stops only at the end of a block of 4 tokens, so a working can end in filler such as
+   "= -6, ,". The official `extract_answer` reads that as -1. `arith.parse_answer` removes trailing spaces, commas
+   and full stops first, then applies the official rule. A digit used as filler still counts as a wrong answer.
 
 ## Full run on AWS (`QUEUE_SET=nar-arith`)
 
@@ -67,7 +70,10 @@ machine timer bounds the start at $45. The Kaggle pilot's timing check replaces 
 
 - CPU checks: `python -m pytest -q tests/test_nar.py tests/test_arith.py`, then `python train/train_nar.py --smoke`.
   They need transformers 4.52 (SDAR's code imports `LossKwargs`).
-- Kaggle: `notebooks/kaggle_arith_nar.ipynb` (GPU T4 x2). It runs the headroom and timing checks, then N1 and N2 side
-  by side, and writes `bundles/arith-nar-*.tar.gz`.
+- Kaggle: `notebooks/kaggle_arith_nar.ipynb` (GPU T4 x2). It runs the offline tests, then the headroom and timing
+  checks, then N1 and N2 side by side, and writes `bundles/arith-nar-<time>.tar.gz`. The pilot does not start when
+  a test fails, fewer than two GPUs are present, a timing run fails or logs a loss that is not finite, or the untuned
+  model gets more than `HEADROOM_MAX` (0.9) right on 3- and on 4-number problems. The check cell prints two untuned
+  answers per operand count with the number read from each.
 - Outputs per run: `outputs/nar/<run>/config.json`, `log.jsonl` (one line per step, one per evaluation) and the
   final LoRA `adapter/`.
