@@ -70,10 +70,12 @@ machine timer bounds the start at $45. The Kaggle pilot's timing check replaces 
 
 - CPU checks: `python -m pytest -q tests/test_nar.py tests/test_arith.py`, then `python train/train_nar.py --smoke`.
   They need transformers 4.52 (SDAR's code imports `LossKwargs`).
-- Kaggle: `notebooks/kaggle_arith_nar.ipynb` (GPU T4 x2). It runs the offline tests, then the headroom and timing
-  checks, then N1 and N2 side by side, and writes `bundles/arith-nar-<time>.tar.gz`. The pilot does not start when
-  a test fails, fewer than two GPUs are present, a timing run fails or logs a loss that is not finite, or the untuned
-  model gets more than `HEADROOM_MAX` (0.9) right on 3- and on 4-number problems. The check cell prints two untuned
-  answers per operand count with the number read from each.
+- Kaggle: `notebooks/kaggle_arith_nar.ipynb` (GPU T4 x2). It runs the offline tests, then 3 training steps of each arm
+  as a memory and timing check, then N1 and N2 side by side, and writes `bundles/arith-nar-<time>.tar.gz`. The pilot
+  does not start when a test fails, fewer than two GPUs are present, or a timing run fails or logs a loss that is not
+  finite. On a T4 it trains with `--grad-checkpointing --micro-batch 4 --min-new 5` and evaluates 50 problems per
+  operand count every 100 steps. The first run (1 Dec 2026) ran out of memory at micro-batch 16 without gradient
+  checkpointing, and one evaluation of 100 problems per operand count took 57 minutes. That run measured the
+  untuned model: majority vote 4%, 7% and 3% on 3, 4 and 5 numbers, with no readable number in 53% of answers.
 - Outputs per run: `outputs/nar/<run>/config.json`, `log.jsonl` (one line per step, one per evaluation) and the
   final LoRA `adapter/`.

@@ -18,6 +18,10 @@ import torch
 # the model on its own code (code/sdar-check-2026-11-14 uninstalled the package for the same reason).
 if "kernels" not in sys.modules:
     sys.modules["kernels"] = None
+# transformers records at import whether `kernels` is installed and later imports it without a guard, so a process
+# that imported transformers before this module would fail on the block. Tell it the package is absent.
+if sys.modules.get("kernels") is None and "transformers.utils.import_utils" in sys.modules:
+    sys.modules["transformers.utils.import_utils"]._kernels_available = False
 
 SDAR_REPO = "JetLM/SDAR-1.7B-Chat"
 SDAR_REVISION = "14fcc4b796f05b9a11aa565b2353199af757d079"
