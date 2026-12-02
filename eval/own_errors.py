@@ -8,7 +8,10 @@ build   For GSM8K test problems outside the other tests, sample K solutions from
         A problem qualifies when at least HIGH of its samples are right and one is wrong. For one wrong solution per
         problem, r(i) is the share of M fresh continuations at temperature 1 that reach the right answer from the
         prefix ending after line i of that solution (r(0) comes from the K samples). Lines from the one that states
-        the final answer on are left out. A binary search finds the first prefix with r < HIGH; the item is kept when
+        the final answer on are left out, and so are headings, rules, "$$" and other lines without a letter or digit:
+        a prefix can end only after a line that states something. Answers are read by final_answer, which reads the
+        model's answer statement (a box, a bold result or the number after the cue), since the model often ends
+        with a sentence such as "Alex charges **$168** for 2 weeks." whose last number is not the answer. A binary search finds the first prefix with r < HIGH; the item is kept when
         that prefix has r <= LOW and the prefix one line shorter has r >= HIGH, so adding that one line takes the
         model from usually right to usually wrong. That prefix is the wrong start. The clean start is a right
         solution to the same problem cut after as many lines (fewer if it is shorter), kept when its r >= HIGH.
@@ -84,6 +87,72 @@ def parse_args(argv=None):
 
 
 # ------------------------------------------------------------------------------------------ text helpers
+STATEMENT = re.compile(r"final answer|answer is|answer\s*:|answer\*\*\s*:|####|\\boxed", re.I)
+BOLD = re.compile(r"\*\*(.+?)\*\*", re.S)
+NUMBER = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+NO_CONTENT = re.compile(r"^\s*(?:#.*|[-*_]{3,}|\$\$|\\\[|\\\])\s*$")
+
+
+def _boxes(text):
+    """The contents of every \\boxed{...}, braces balanced."""
+    out, i = [], 0
+    while (j := text.find("\\boxed{", i)) >= 0:
+        k, depth = j + 7, 1
+        while k < len(text) and depth:
+            depth += {"{": 1, "}": -1}.get(text[k], 0)
+            k += 1
+        out.append(text[j + 7:k - 1] if depth == 0 else text[j + 7:])
+        i = k
+    return out
+
+
+def _plain(s):
+    """LaTeX money, percent, spacing, \\text{} and simple fractions as plain text."""
+    s = re.sub(r"\\d?frac\{(-?[\d.]+)\}\{(-?[\d.]+)\}",
+               lambda m: repr(float(m.group(1)) / float(m.group(2))) if float(m.group(2)) else m.group(0), s)
+    s = re.sub(r"\\(?:text|textbf|mathrm|mathbf)\{([^{}]*)\}", r" \1 ", s)
+    return s.replace("\\$", " ").replace("$", " ").replace("\\%", " ").replace("\\,", "").replace("\\!", "")
+
+
+def _result(s):
+    """The number after the last "=" of a box or bold span, else its first number."""
+    m = NUMBER.search(_plain(s).split("=")[-1])
+    return scoring.to_num(m.group(0)) if m else None
+
+
+def final_answer(text):
+    """The answer a whole solution ends with: the last \\boxed{} with a number (the number after its last "="), else,
+    from the last line that names the answer ("Final Answer", "answer is", "Answer:" or "####"), the last bold span
+    with an "=" and a number after it, else the first bold span with a number, else the first number after the cue.
+    Without a box or such a line, the rule of selfcorrect/scoring.py (the last number)."""
+    for b in reversed(_boxes(text)):
+        if (v := _result(b)) is not None:
+            return v
+    lines = text.split("\n")
+    idx = max((i for i, line in enumerate(lines) if STATEMENT.search(line)), default=None)
+    if idx is None:
+        return scoring.predicted_answer(text)
+    region = "\n".join(lines[idx:])
+    bold = BOLD.findall(region)
+    for b in reversed([b for b in bold if "=" in b]):
+        if (v := _result(b)) is not None:
+            return v
+    for b in bold:
+        if (v := _result(b)) is not None:
+            return v
+    m = NUMBER.search(_plain(region[STATEMENT.search(region).end():]))
+    return scoring.to_num(m.group(0)) if m else scoring.predicted_answer(text)
+
+
+def is_right(text, gold, tol=1e-6):
+    pred = final_answer(text)
+    return pred is not None and abs(pred - gold) < tol
+
+
+def states_something(line):
+    return bool(line.strip()) and not NO_CONTENT.match(line) and re.search(r"[A-Za-z0-9]", line) is not None
+
+
 def line_cuts(text):
     """Character offsets just after each non-empty line of a solution, without the newline."""
     cuts, pos = [], 0
@@ -96,13 +165,15 @@ def line_cuts(text):
 
 
 def answer_free_cuts(text):
-    """line_cuts up to, and without, the first line that states a final answer ("answer is", "####", a box)."""
-    out, start = [], 0
-    for c in line_cuts(text):
-        if scoring.FINAL.search(text[start:c]):
+    """Cuts after the lines that state something, up to and without the first line that names the final answer."""
+    out, pos = [], 0
+    for line in text.split("\n"):
+        end = pos + len(line)
+        if STATEMENT.search(line) or scoring.FINAL.search(line):
             break
-        out.append(c)
-        start = c
+        if states_something(line):
+            out.append(end)
+        pos = end + 1
     return out
 
 
@@ -198,7 +269,7 @@ def build(a, model, tok, eos_ids, device):
     sols = sample([T.prompt_text(tok, p["question"], "") for p in probs], a.k)
     with open(os.path.join(a.out, f"samples-{tag}.jsonl"), "w") as f:
         for p, ss in zip(probs, sols):
-            p["samples"] = [{"text": s, "correct": scoring.is_correct(s, p["gold"])} for s in ss]
+            p["samples"] = [{"text": s, "correct": is_right(s, p["gold"])} for s in ss]
             p["r0"] = sum(s["correct"] for s in p["samples"]) / len(ss)
             f.write(json.dumps(p) + "\n")
     print(f"sampled {len(probs) * a.k} solutions in {time.time() - t0:.0f} s", flush=True)
@@ -223,7 +294,7 @@ def build(a, model, tok, eos_ids, device):
         conts = sample(prompts, a.m)
         for (c, i), cs in zip(pairs, conts):
             pre = prefix(c, i)
-            c["rates"][i] = sum(scoring.is_correct(pre + x, c["prob"]["gold"]) for x in cs) / len(cs)
+            c["rates"][i] = sum(is_right(pre + x, c["prob"]["gold"]) for x in cs) / len(cs)
 
     kept = run_search(cands, measure, a.high, a.low, deadline=deadline)
     print(f"{len(cands)} wrong solutions searched, {len(kept)} with a sharp drop, {time.time() - t0:.0f} s", flush=True)
@@ -244,13 +315,14 @@ def build(a, model, tok, eos_ids, device):
         conts = sample(prompts, a.m)
         for c, cs in zip(clean_pairs, conts):
             pre = c["clean"]["text"][:c["clean"]["cuts"][c["clean"]["lines"] - 1]]
-            c["clean"]["rate"] = sum(scoring.is_correct(pre + x, c["prob"]["gold"]) for x in cs) / len(cs)
+            c["clean"]["rate"] = sum(is_right(pre + x, c["prob"]["gold"]) for x in cs) / len(cs)
 
     items = []
     for c in kept:
         i = c["bad_line"]
         wrong = prefix(c, i)
-        line = c["text"][(c["cuts"][i - 2] + 1) if i > 1 else 0:c["cuts"][i - 1]].strip()
+        end = c["cuts"][i - 1]
+        line = c["text"][c["text"].rfind("\n", 0, end) + 1:end].strip()
         cl = c.get("clean")
         clean_ok = cl is not None and cl.get("rate", 0.0) >= a.high
         items.append({"id": c["prob"]["id"], "question": c["prob"]["question"], "gold": c["prob"]["gold"],

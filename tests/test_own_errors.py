@@ -31,6 +31,27 @@ def test_answer_free_cuts_stop_before_the_final_answer_line():
     assert len(O.answer_free_cuts("12 - 2 = 10.\n10 / 2 = 5.\n#### 5")) == 2
 
 
+@pytest.mark.parametrize("text, want", [
+    ("### Final Answer:\nAlex charges **$168** for 2 weeks of tutoring.", 168),     # a number after the answer
+    ("### Final Answer:\n$$\n\\boxed{\\$75.00}\n$$\nTerry spends **$75.00** over 30 days.", 75),
+    ("### **Final Answer:**\n$$\n\\boxed{15 + 9 + 8 = 32}\n$$", 32),          # the result after "="
+    ("$$\n\\boxed{65,\\!960} \\, \\text{dollars}\n$$", 65960),
+    ("**Answer:** Her brother will be **21 years old** in 3 years.", 21),
+    ("### Final Answer:\n- **Blue left = 4**\n- **Red left = 6**\n**4 blue + 6 red = 10 left**", 10),
+    ("### Answer:\nFern makes **$64,800 more** with the **Widgeteer 3000**.", 64800),
+    ("12 - 2 = 10.\n10 / 2 = 5.\nThe answer is 5.", 5),
+    ("She has 12 - 2 = 10 apples left over 3 days.", 3),                          # no answer line: the last number
+])
+def test_final_answer_reads_the_answer_statement(text, want):
+    assert O.final_answer(text) == want
+
+
+def test_cuts_fall_only_after_lines_that_state_something():
+    text = "### Step 1: Count\n\nSara has 4 * 3 = 12.\n---\n$$\n12 - 2 = 10\n$$\n### Final Answer:\n**10**"
+    cuts = O.answer_free_cuts(text)
+    assert [text[:c].split("\n")[-1] for c in cuts] == ["Sara has 4 * 3 = 12.", "12 - 2 = 10"]
+
+
 @pytest.mark.parametrize("line, want", [
     ("After eating 2, she has 12 - 2 = 11 apples.", False),
     ("Sara picks 4 * 3 = 12 apples.", True),
