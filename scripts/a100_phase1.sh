@@ -35,6 +35,8 @@
 #                     positions inside each block, 60 distinct wrong and 60 distinct clean starts. No training.
 #                     FIX_SAMPLE_TEMP, FIX_ORDER, FIX_NUDGE and FIX_MIN_NEW (no stop before this many new tokens)
 #                     set the same choices for the nar-fix-pair runs.
+#   rescore           scores the second SDAR repair test's saved answers again under variants of the reward and
+#                     applies the same gate to each (eval/rescore_repair.py). No sampling, no training.
 #   nar-arith         the full arithmetic run of docs/arith-nar.md: the GFlowNet (N1), GRPO on the same reward (N2) and
 #                     GRPO with an answer check (N3), 1,000 steps of 32 problems with 16 samples, run 0, 14 hours per run.
 #   mdm-repair        the repair test with a fully non-autoregressive model (eval/repair_test_mdm.py, docs/fix-mdm.md):
@@ -166,6 +168,13 @@ case "$QUEUE_SET" in
         EXTRA=()
         SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-300}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
         PROMPTS=${PROMPTS:-8}; K=${K:-8}; MICRO_BATCH=${MICRO_BATCH_NAR:-2} ;;
+    rescore)
+        # Rescores the second SDAR repair test's saved answers under variants of the reward (eval/rescore_repair.py).
+        TRAINER=eval/rescore_repair.py; NAR=1
+        QUEUE=("rescore:--rows outputs/nar-fix-repair-repair-rand-t06-s0/repair_test.jsonl outputs/nar-fix-repair-repair-conf-t06-s0/repair_test.jsonl")
+        EXTRA=()
+        SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-300}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
+        PROMPTS=${PROMPTS:-8}; K=${K:-8}; MICRO_BATCH=${MICRO_BATCH_NAR:-2} ;;
     mdm-repair)
         # Every setting is in docs/fix-mdm.md. Each entry writes repair_test.jsonl and its summary in log.jsonl.
         TRAINER=eval/repair_test_mdm.py; NAR=1
@@ -195,7 +204,7 @@ case "$QUEUE_SET" in
         SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-150}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
         PROMPTS=${PROMPTS:-4}; K=${K:-4}; MICRO_BATCH=${MICRO_BATCH_NAR:-4} ;;
     *)
-        echo "QUEUE_SET must be phase1, poison, attack, subtb, nar-fix, nar-fix-pair, nar-arith, nar-fix-repair, mdm-repair, mdm-pair or mdm-check"; exit 1 ;;
+        echo "QUEUE_SET must be phase1, poison, attack, subtb, nar-fix, nar-fix-pair, nar-arith, nar-fix-repair, rescore, mdm-repair, mdm-pair or mdm-check"; exit 1 ;;
 esac
 SEEDS=${SEEDS:-"0 1"}; STEPS=${STEPS:-60}; EVAL_EVERY=${EVAL_EVERY:-20}; EVAL_SAMPLES=${EVAL_SAMPLES:-8}
 if [ -n "$PROMPTS" ]; then EXTRA+=(--prompts "$PROMPTS"); fi
@@ -356,6 +365,7 @@ case "${1:-}" in
         if [ -n "$NAR" ]; then
             "$RUN_PY" -m pytest -q tests/test_nar.py tests/test_arith.py tests/test_mdm.py
             case "$QUEUE_SET" in
+                rescore) smoke=(eval/rescore_repair.py --smoke --run smoke-rescore) ;;
                 mdm-pair|mdm-check) smoke=(train/train_mdm.py --smoke --method tb --nudge 0.5 --run smoke-mdm-train) ;;
                 mdm-*) smoke=(eval/repair_test_mdm.py --smoke --run smoke-mdm) ;;
                 nar-fix*) smoke=(train/train_nar.py --smoke --task fix) ;;
