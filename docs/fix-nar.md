@@ -123,3 +123,5 @@ If a setting passes, the pair runs with it: `FIX_SAMPLE_TEMP`, `FIX_ORDER` and `
 - The nudge stays only if answers after " Wait" repair at least as often as own answers.
 
 The test takes about 30 to 45 minutes per setting on the L4, so about 1.5 hours with setup. At $1.127 an hour that is about $2, and at most $4.50 under the 4-hour timer.
+
+**A floor on answer length (2 Dec).** On Dream, both methods collapsed to empty answers within about 20 steps (`results/2026-12-02-mdm-pair.md`). An empty continuation scores about −56 under the likelihood reward, while writing the working scores −140 to −260, so the reward pays for skipping the work. SDAR can stop at any block start, so the same collapse threatens this pair. The repository owner approved a floor on 2 Dec. `FIX_MIN_NEW=32` (`--min-new 32`) allows no stop decision before 32 new tokens, in the repair test, in training for both methods and in evaluation. The reward is unchanged. Methods may still drift toward the shortest answer the floor allows; the logged `answer_tokens` shows whether they do. The pair's sampled evaluation now uses the training temperature (`--eval-temp`).

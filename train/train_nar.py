@@ -398,7 +398,7 @@ class Fix:
         out = []
         for p_ in prompts:
             b = nar.sample(self.policy, p_, n, max_new, temperature=temperature, min_new=self.a.min_new,
-                           tokens_per_step=self.a.eval_tokens_per_step)
+                           tokens_per_step=self.a.eval_tokens_per_step, pick=self.a.order)
             out.append([b.answer_ids(i) for i in range(n)])
         return out
 
