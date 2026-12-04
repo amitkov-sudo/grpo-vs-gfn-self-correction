@@ -1,5 +1,7 @@
 # Arithmetic pilot 2 on Kaggle, 1 to 2 Dec 2026
 
+> 4 Dec 2026: the answer reader changed (`docs/arith-nar.md`, difference 8). `results/2026-12-04-arith-control.md` recounts these two runs with it and answers the question about the worked problems. The numbers below use the reader as it was.
+
 Kaggle notebook `alexmitkov/notebook6f85f52d48`, version 1 (`notebooks/kaggle_arith_nar.ipynb`, `docs/arith-nar.md`), two T4s, 9 h 56 min. SDAR-1.7B-Chat wrote Hu et al.'s integer arithmetic without the calculator: blocks of 4 tokens left to right, random order inside each block. The frozen Qwen3-1.7B-Base scored each answer with log p(Z | X) + log p(Y | X, Z). Each step had 8 problems with 16 samples, and answers had a 5-token minimum.
 
 - **N1:** the paper's modified sub-trajectory balance at block starts, with its replay buffer seeded with 50 worked problems.

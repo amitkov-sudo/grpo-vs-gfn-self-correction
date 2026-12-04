@@ -31,7 +31,7 @@ This study asks whether that advantage holds against GRPO when a regular languag
 | Replay buffer | 50 per problem, seeded with the 50 worked problems, near-duplicates merged by edit distance | the same (Table 4 uses 50 seeds; the released config's `num_train` is 10) |
 | Samples per problem, problems per step, steps | 16, 32, 1,000 (pilot: 16, 8, 300) | 16, 32, 1,000 |
 | Answer length | up to 48 tokens in training, 64 at evaluation | 5 to 18 tokens with the calculator |
-| Evaluation | majority vote over 10 samples at temperature 0.1, the official `extract_answer` after trailing spaces, commas and full stops are removed | majority vote, the official `extract_answer` |
+| Evaluation | majority vote over 10 samples at temperature 0.1, the official `extract_answer` with three changes for filler (difference 8) | majority vote, the official `extract_answer` |
 | Test problems | the released 3-, 4- and 5-number test files without the problems that also appear in training | the released files |
 
 ## Differences from the paper, and why
@@ -53,9 +53,19 @@ This study asks whether that advantage holds against GRPO when a regular languag
 6. **Test overlap.** The released test files share 15 and 6 problems with the worked problems, and 85 and 50 with the
    answer-only problems, at 3 and 4 numbers. Those problems are dropped from the tests.
 7. **Precision.** A T4 has no bf16, so both models run in fp16, and the LoRA weights stay in fp32 with loss scaling.
-8. **Reading the answer.** SDAR stops only at the end of a block of 4 tokens, so a working can end in filler such as
-   "= -6, ,". The official `extract_answer` reads that as -1. `arith.parse_answer` removes trailing spaces, commas
-   and full stops first, then applies the official rule. A digit used as filler still counts as a wrong answer.
+8. **Reading the answer.** SDAR stops only at the end of a block of 4 tokens, and not before the 5-token minimum, so
+   a short answer has to fill the span up to its first stopping point: 5 tokens on 3-number problems, 6 on 4 and 7
+   on 5. `arith.parse_answer` applies the official `extract_answer` with three changes.
+   - Trailing spaces, commas and full stops are removed first. The untuned model ends workings in filler such as
+     "= -6, ,", which the official rule reads as -1.
+   - A whole number followed by a decimal point and zeros reads as that number, so "2.000" reads as 2 (from
+     4 December 2026). A trained policy pads a bare answer this way, and the official rule reads it as -1. In the
+     control run of 3 to 4 December this hid 40 of 41 right majority votes on 3-number problems
+     (`results/2026-12-04-arith-control.md`). Other decimals ("5.555") stay unreadable.
+   - An answer with no readable number returns None, where the official rule returns -1 (from 4 December 2026).
+     Three of the 50 four-number test problems have the answer -1, and an unreadable answer counted as right there.
+
+   A digit used as filler still counts as a wrong answer.
 
 ## Full run on AWS (`QUEUE_SET=nar-arith`)
 
@@ -65,6 +75,24 @@ after a restart and stops at 13 hours to evaluate and save. Start it with
 `bash scripts/sagemaker/launch.sh next scripts/sagemaker/queue-nar-arith.env` once the non-autoregressive fix queue
 has ended. My estimate before any GPU timing is about 12.5 hours per arm, 38 hours and about $43 in all; the 40-hour
 machine timer bounds the start at $45. The Kaggle pilot's timing check replaces the estimate.
+
+## Control and repeat runs on Kaggle (from 3 December 2026)
+
+The second pilot gave sub-trajectory balance the 50 worked problems and gave GRPO none. The control
+(`notebooks/kaggle_arith_nar_control.ipynb`, 3 to 4 December) ran sub-trajectory balance without them
+(`--seed-rationales 0`). It reached 41, 25 and 9 of 50 on 3, 4 and 5 numbers at step 264, above both runs with the
+worked problems, once the reader took "2.000" as 2 (difference 8). `results/2026-12-04-arith-control.md` has the
+numbers and their limits. Each setting has one run.
+
+`notebooks/kaggle_arith_nar_repeat.ipynb` repeats the control and GRPO side by side on a new seed. One switch,
+`SEED`, names the run: session 1 uses 1 and session 2 uses 2. Its settings are the control's, with two changes:
+an evaluation every 50 steps, and the reader of this commit. Before training it runs
+`eval/score_answer_forms.py`, which scores six fixed answers per test problem under the reward: the bare right
+number, the same number padded with zeros as the trained policy writes it, a wrong number in that form, the
+question restated three times as GRPO writes it, the question once, and the worked steps. Its table says whether
+GRPO stopped at a higher reward than a right answer earns.
+
+`eval/recount_arith.py` reads the saved answers of earlier runs again with the current reader.
 
 ## Running
 
@@ -77,5 +105,7 @@ machine timer bounds the start at $45. The Kaggle pilot's timing check replaces 
   operand count every 100 steps. The first run (1 Dec 2026) ran out of memory at micro-batch 16 without gradient
   checkpointing, and one evaluation of 100 problems per operand count took 57 minutes. That run measured the
   untuned model: majority vote 4%, 7% and 3% on 3, 4 and 5 numbers, with no readable number in 53% of answers.
+- Repeat runs: `notebooks/kaggle_arith_nar_repeat.ipynb`, with `SEED` set per session. It writes
+  `bundles/arith-nar-repeat-s<seed>-<time>.tar.gz` and `outputs/nar/answer-forms/answer_forms.md`.
 - Outputs per run: `outputs/nar/<run>/config.json`, `log.jsonl` (one line per step, one per evaluation) and the
   final LoRA `adapter/`.

@@ -59,20 +59,35 @@ def reward_prompt(train, k=3):
     return "\n".join(x["query"] + " " + x["rationale"] + x["sol"] for x in train[:k]) + "\n"
 
 
+def _as_int(word):
+    """int() as the official rule applies it, plus a whole number written with zeros after a decimal point."""
+    word = word.strip().strip(".")
+    try:
+        return int(word)
+    except ValueError:
+        if re.fullmatch(r"-?\d+\.0+", word):
+            return int(word.split(".")[0])
+        raise
+
+
 def parse_answer(text, query=""):
     """extract_answer of the official code, applied to the question followed by the working: the integer after the
-    last "=", else the last word as an integer, else -1. The paper scores the majority vote of these over 10 samples.
+    last "=", else the last word as an integer. The paper scores the majority vote of these over 10 samples.
 
-    One addition: trailing spaces, commas and full stops are removed first. SDAR stops only at the end of a block of
-    4 tokens, so a working can end in filler such as "= -6, ," that the official rule reads as -1."""
+    Three differences from the official rule. SDAR may stop only at the end of a block of 4 tokens and not before
+    --min-new tokens, so a short answer has to fill the span up to its first stopping point. (1) Trailing spaces,
+    commas and full stops are removed first ("= -6, ," reads as -6). (2) A whole number followed by a decimal point
+    and zeros reads as that number ("2.000" reads as 2): a trained policy pads a bare answer this way. (3) An answer
+    with no readable number returns None, where the official rule returns -1; -1 is also the right answer of some
+    problems, and an unreadable answer must not count as right there."""
     s = ((query + " " + text) if query else text).rstrip(" ,.\n")
     try:
         try:
-            return int(s.split("=")[-1].strip().strip("."))
+            return _as_int(s.split("=")[-1])
         except ValueError:
-            return int(s.split()[-1].strip().strip("."))
+            return _as_int(s.split()[-1])
     except (ValueError, IndexError):
-        return -1
+        return None
 
 
 def lev(a, b):

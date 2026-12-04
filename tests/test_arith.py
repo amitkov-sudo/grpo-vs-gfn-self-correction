@@ -30,7 +30,14 @@ def test_reward_prompt_matches_the_official_format():
     ("6 - 0 = 6, 6 - 4 = 2, 2 - 8 = -6.", -6),
     ("-6", -6),                      # no "=": the last word, as the official code falls back to
     ("6 - 0 = 6, 6 - 4", 4),         # after the last "=" sits "6, 6 - 4", so the last word counts
-    ("", -1),
+    ("", None),                      # unreadable: None, never -1, which is the right answer of some problems
+    ("2.000", 2),                    # zeros after a decimal point as filler: the number counts
+    ("21.00", 21),
+    ("0 - 9 + 7 = -2.00", -2),
+    ("5 - 7 = -1.0", -1),
+    ("5.555", None),                 # other decimals stay unreadable
+    ("19.50", None),
+    ("2.", 2),
     ("2 - 8 = -6, ,", -6),           # block filler after the result: stripped before the official rule
     ("-6 , .", -6),
     ("2 - 8 = -6, 1", 1),            # a digit as filler stays a wrong answer
