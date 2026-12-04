@@ -29,3 +29,21 @@ Reading:
 - a repaired worked example in the reward prompt;
 - both;
 - log p(Y | X, Z) alone, as a reference.
+
+## Rescoring under variants of the reward (2 Dec, run `rescore-rescore-s0`, commit d656b6f)
+
+`eval/rescore_repair.py` scored the same 1,920 answers again under the frozen Qwen3-1.7B, with nothing sampled anew, and applied the same gate. The raw files are in `outputs/aws-rescore/`.
+
+| Variant | Random positions: picks right (random) | Confident-first: picks right (random) | Pass | Clean starts: picks that open with doubt |
+|---|---|---|---|---|
+| v0, the test's reward, text re-encoded | 5 (9.12) | 5 (11.5) | no | 3 and 12 |
+| cut: Z ends at the answer's own answer statement | 5 (9.12) | 4 (11.5) | no | 2 and 7 |
+| demo: a repaired worked example in the reward prompt | 4 (9.12) | 5 (11.5) | no | 3 and 11 |
+| cut and demo | 4 (9.12) | 4 (11.5) | no | 2 and 8 |
+| answer: log p(Y \| X, Z) alone (not the PI's reward) | 31 (9.12) | 29 (11.5) | yes | 32 and 27 |
+
+Reading:
+- No variant that keeps the reward's form passes. Cutting the text after the answer and showing a repair in the reward prompt each move the picks by one at most.
+- Without its log p(Z | X) term, the reward picks repairs on 29 to 31 of the 60 wrong starts and ranks a right answer above a wrong one in 80% of pairs. The p(Z | X) term is what buries the repairs: a repair contradicts the written start, which X holds.
+- That reward also picks an answer after " Wait" on 27 to 32 of the 60 clean starts. These answers open with doubt about a correct step, so a method trained on it would learn false alarms along with repairs.
+- **Side finding: the test scored SDAR's own token ids.** Re-encoding the same text with the reward model's tokenizer changed log R by more than 20 for 264 and 306 of the 960 answers in each setting, about +58 on average for those answers, with the same length. SDAR's sampler can pick unusual splits of a word into tokens, which the reward model finds unlikely. Scoring the canonical encoding of the text removes that charge. It does not change the gate here, but future runs should score text, not the policy's ids.
