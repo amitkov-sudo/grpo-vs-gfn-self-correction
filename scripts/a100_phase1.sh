@@ -38,7 +38,8 @@
 #                     set the same choices for the nar-fix-pair runs.
 #   nar-fix-self      the self-anchored SDAR pair (docs/fix-nar.md): sub-trajectory balance with the frozen untuned
 #                     SDAR as prior and FIX_BETA (default 2) on the answer term, against GRPO on the answer term
-#                     alone; temperature 0.6, half of each group after " Wait", 150 steps, run 0, two 2-step checks first.
+#                     alone and GRPO with a KL penalty of 1 / FIX_BETA toward the untuned SDAR; temperature 0.6, half
+#                     of each group after " Wait", 150 steps, run 0, three 2-step checks first.
 #   rescore           scores the second SDAR repair test's saved answers again under variants of the reward and
 #                     applies the same gate to each (eval/rescore_repair.py). No sampling, no training.
 #   nar-arith         the full arithmetic run of docs/arith-nar.md: the GFlowNet (N1), GRPO on the same reward (N2) and
@@ -181,10 +182,13 @@ case "$QUEUE_SET" in
         SUBTB_MAX_HOURS=${SUBTB_MAX_HOURS:-13}; GRPO_MAX_HOURS=${GRPO_MAX_HOURS:-13}
         SHARED="--task fix --lora-rank 64 --lora-alpha 64 --lora-dropout 0.1 --weight-decay 0.01 --warmup 20 --grad-clip 1.0 --wrong-kind misread-first --exclude-reward-demos --eval-all-sc --tokens-per-step ${TPS:-2} --grad-checkpointing --save-checkpoints --resume --reward-shots $REWARD_SHOTS --nudge 0.5 --sample-temp 0.6 --eval-temp 0.6 --order random --min-new 0"
         SUBTB="$SHARED --method subtb --prior self --likelihood-beta ${FIX_BETA:-2} --reward-temp-start 1.0 --reward-temp-end 1.0 --pf-temp-low 0.5 --pf-temp-high 0.8 --subtb-max-states 12"
-        GRPO="$SHARED --method grpo --grpo-reward likelihood --prior none"
+        # The GRPO runs skip the step-0 evaluation: SubTB-self holds it (same untuned model, same test and seeds).
+        GRPO="$SHARED --method grpo --grpo-reward likelihood --prior none --no-eval0"
+        GRPO_KL="$GRPO --anchor --likelihood-beta ${FIX_BETA:-2}"
         TINY="--steps 2 --eval-every 0 --eval-n 2 --eval-samples 2 --eval-all-sc-n 2 --max-hours 0"
-        QUEUE=("check-SubTB:$SUBTB $TINY" "check-GRPO:$GRPO $TINY"
-               "SubTB-self:$SUBTB --max-hours $SUBTB_MAX_HOURS" "GRPO-answer:$GRPO --max-hours $GRPO_MAX_HOURS")
+        QUEUE=("check-SubTB:$SUBTB $TINY" "check-GRPO:$GRPO $TINY" "check-GRPO-KL:$GRPO_KL $TINY"
+               "SubTB-self:$SUBTB --max-hours $SUBTB_MAX_HOURS" "GRPO-answer:$GRPO --max-hours $GRPO_MAX_HOURS"
+               "GRPO-KL:$GRPO_KL --max-hours $GRPO_MAX_HOURS")
         EXTRA=(--location-n 0)
         SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-150}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
         PROMPTS=${PROMPTS:-8}; K=${K:-8}; MICRO_BATCH=${MICRO_BATCH_NAR:-2} ;;

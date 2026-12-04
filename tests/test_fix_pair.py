@@ -81,3 +81,11 @@ def test_self_prior_goes_with_subtb_and_no_reward_temperature():
                 ["--task", "arith", "--prior", "self"] + temps):
         with pytest.raises(SystemExit):
             N.parse_args(bad)
+
+
+def test_anchor_goes_with_grpo_on_the_answer_term():
+    base = ["--task", "fix", "--nudge", "0.5", "--method", "grpo", "--grpo-reward", "likelihood"]
+    a = N.parse_args(base + ["--prior", "none", "--anchor", "--likelihood-beta", "2", "--no-eval0"])
+    assert a.anchor and a.likelihood_beta == 2.0 and a.no_eval0
+    with pytest.raises(SystemExit):
+        N.parse_args(base + ["--anchor"])                     # the judge's prior is already in that reward

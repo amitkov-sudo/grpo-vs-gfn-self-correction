@@ -340,5 +340,10 @@ def test_reference_prefix_is_the_untuned_policy_whatever_the_adapter_holds(sd):
             if "lora_B" in name:
                 p.add_(0.1)
     assert torch.allclose(nar.reference_prefix(sdp, b, temperature=0.6), ref, atol=1e-5)      # the adapter is ignored
+    prefix, whole = nar.reference_terms(sdp, b, temperature=0.6)
+    with model.disable_adapter():
+        tok, q, c = nar.replay(sdp, b, with_grad=False, temperature=0.6)
+    assert torch.allclose(prefix, ref, atol=1e-5)
+    assert torch.allclose(whole, nar.seq_logp(b, tok, q, c).double(), atol=1e-4)              # with the stop decision
     assert not torch.allclose(ref[:, 1:], own(), atol=1e-3)                                   # the policy has moved
     model.unload()

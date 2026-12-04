@@ -389,9 +389,17 @@ def reference_prefix(sd, batch, temperature=1.0, micro_batch=4):
     given temperature, of each sample's trajectory up to the start of block j: the tokens of the blocks before j,
     forced ones included, and the decisions to continue. Column 0 is 0. This is the prior term of the self-anchored
     reward: Hu et al. (2024) score log p(Z | X) with the model they train, frozen."""
-    tok, _, c = replay(sd, batch, with_grad=False, micro_batch=micro_batch, adapter_off=True, temperature=temperature)
+    return reference_terms(sd, batch, temperature, micro_batch)[0]
+
+
+@torch.no_grad()
+def reference_terms(sd, batch, temperature=1.0, micro_batch=4):
+    """reference_prefix's [n, J + 1] table, and [n] the frozen untuned policy's log-probability of each whole
+    trajectory with its stop decision (seq_logp under the untuned policy), from one replay."""
+    tok, q, c = replay(sd, batch, with_grad=False, micro_batch=micro_batch, adapter_off=True, temperature=temperature)
     trans = transitions(batch, tok, c).double().cpu()
-    return torch.cat([torch.zeros(trans.shape[0], 1, dtype=torch.float64), trans.cumsum(1)], 1)
+    prefix = torch.cat([torch.zeros(trans.shape[0], 1, dtype=torch.float64), trans.cumsum(1)], 1)
+    return prefix, seq_logp(batch, tok, q, c).double().cpu()
 
 
 def taken(batch, q_lp, c_lp):

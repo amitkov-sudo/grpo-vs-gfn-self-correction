@@ -74,7 +74,15 @@ def parse_args(argv=None):
                         "sampled trajectory, as Hu et al. score with the model they train (--method subtb only). "
                         "none: the answer term log p(Y | X, Z) alone (--method grpo --grpo-reward likelihood only)")
     p.add_argument("--likelihood-beta", type=float, default=1.0,
-                   help="fix, --prior self: exponent on the answer term, log R = log prior + beta log p(Y | X, Z)")
+                   help="fix: beta. With --prior self, the exponent on the answer term, log R = log prior + beta "
+                        "log p(Y | X, Z). With --anchor, the KL penalty is 1 / beta")
+    p.add_argument("--anchor", action="store_true",
+                   help="fix, --method grpo --prior none: each answer's reward loses (log pi - log pi_ref) / beta, a KL "
+                        "penalty toward the frozen untuned policy. Its optimum is the target of --prior self, "
+                        "pi_ref times p(Y | X, Z)^beta, reached by a policy gradient on the policy's own answers")
+    p.add_argument("--no-eval0", action="store_true",
+                   help="skip the evaluation at step 0 (another run of the same queue holds it: same untuned model, "
+                        "same test and seeds)")
     p.add_argument("--prior-weight", type=float, default=1.0,
                    help="fix: weight w on log p(Z | X) in the likelihood reward, log R = w log p(Z | X) + "
                         "log p(Y | X, Z); 1 is the reward of Hu et al. (docs/fix-nar.md)")
@@ -149,6 +157,8 @@ def parse_args(argv=None):
         p.error("--repair-test and --prior-weight go with --prior judge")
     if a.likelihood_beta <= 0:
         p.error("--likelihood-beta must be positive")
+    if a.anchor and a.prior != "none":
+        p.error("--anchor goes with --method grpo --grpo-reward likelihood --prior none")
     if a.order == "confidence" and a.method == "subtb" and a.nudge and not a.repair_test:
         p.error("--order confidence with SubTB needs --nudge 0: a nudged answer's forced-first path is not the "
                 "policy's own under the confidence order, so its P_F would not be exact")
@@ -358,7 +368,7 @@ class Fix:
         self.reward = arith.LikelihoodReward(rm, rtok, "", None, self.r_eos, micro_batch=8)
         self.pf_temp = None
         self.nudged = []
-        self.n_on, self.diag, self.ref = 0, {}, None
+        self.n_on, self.diag, self.ref, self.ref_seq = 0, {}, None, None
 
     def items(self, rng, n):
         self.pf_temp = rng.uniform(self.a.pf_temp_low, self.a.pf_temp_high)   # one tempered temperature per step
@@ -409,7 +419,7 @@ class Fix:
         self.diag["answer_ll"] = sum(v[-1] for v in ell) / len(ell)
         # The frozen untuned policy's log-probability of each prefix: the prior of --prior self, and for both
         # priors the yardstick of how far training has moved the policy (question_step).
-        self.ref = nar.reference_prefix(self.policy, batch, temperature=a.sample_temp)
+        self.ref, self.ref_seq = nar.reference_terms(self.policy, batch, temperature=a.sample_temp)
         if a.prior == "none":
             return ell
         return [[float(self.ref[i, j]) + a.likelihood_beta * v for j, v in zip(pts, vals)]
@@ -589,7 +599,12 @@ def question_step(a, task, item, rng, step, scaler):
     else:
         r = final if lik_grpo else right
         r = torch.tensor([float(x) for x in r], device=tok_lp.device)
-        loss = losses.pg_loss(nar.seq_logp(batch, tok_lp, q_lp, c_lp), r, batch.x.shape[0], normalize_std=True)
+        lp = nar.seq_logp(batch, tok_lp, q_lp, c_lp)
+        if a.anchor:                          # GRPO with a KL penalty of 1 / beta toward the untuned policy
+            loss = losses.pg_loss(lp, r, batch.x.shape[0], ref_logp=task.ref_seq.to(lp), anchor_beta=a.likelihood_beta,
+                                  normalize_std=True)
+        else:
+            loss = losses.pg_loss(lp, r, batch.x.shape[0], normalize_std=True)
     (scaler.scale(loss) if scaler is not None else loss).backward()
     task.after_step(item, kind, answers, final)
     stats.update(loss=float(loss.detach()), temp=temp, length=sum(map(len, answers)) / len(answers),
@@ -773,7 +788,7 @@ def main(argv=None):
         write({"repair_test": repair_test(a, task, out), "t": round(time.time() - t0, 1)})
         log.close()
         return out
-    if start_step == 0:
+    if start_step == 0 and not a.no_eval0:
         write({"eval": task.evaluate(0, out), "t": round(time.time() - t0, 1)})
     if a.eval_only:
         log.close()
