@@ -376,6 +376,24 @@ def replay(sd, batch, allowed_ids=None, with_grad=True, micro_batch=8, adapter_o
     return pack(tok_out), pack(q_out), pack(c_out)
 
 
+def transitions(batch, tok_lp, c_lp):
+    """[n, J] log-probability of writing each block: its tokens and, where a stop decision was taken there and the
+    sample went on, the decision to continue."""
+    cont = torch.where(batch.stop_eval.to(c_lp.device) & ~batch.stopped.to(c_lp.device), c_lp, torch.zeros_like(c_lp))
+    return tok_lp + cont
+
+
+@torch.no_grad()
+def reference_prefix(sd, batch, temperature=1.0, micro_batch=4):
+    """[n, J + 1] log-probability, under the model with its adapter switched off (the frozen untuned policy) at the
+    given temperature, of each sample's trajectory up to the start of block j: the tokens of the blocks before j,
+    forced ones included, and the decisions to continue. Column 0 is 0. This is the prior term of the self-anchored
+    reward: Hu et al. (2024) score log p(Z | X) with the model they train, frozen."""
+    tok, _, c = replay(sd, batch, with_grad=False, micro_batch=micro_batch, adapter_off=True, temperature=temperature)
+    trans = transitions(batch, tok, c).double().cpu()
+    return torch.cat([torch.zeros(trans.shape[0], 1, dtype=torch.float64), trans.cumsum(1)], 1)
+
+
 def taken(batch, q_lp, c_lp):
     """[n, J] log-probability of the stop decision each sample took at each block start (0 without a decision)."""
     stopped = batch.stopped.to(q_lp.device)

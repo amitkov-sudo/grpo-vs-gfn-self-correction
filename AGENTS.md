@@ -44,6 +44,8 @@ Result, 25 Nov (`results/2026-11-25-kaggle-prelim.md`): T4 fixed 47/60 planted e
 
 **Fully non-autoregressive policy (from 2 Dec).** The repository owner chose a policy with no left-to-right part; SDAR writes its blocks of 4 left to right. `selfcorrect/mdm.py` samples Dream-v0-Instruct-7B, Qwen2.5-7B trained further as a masked diffusion model with full attention, filling a 256-token canvas in any order with the most confident positions first. `QUEUE_SET=mdm-repair` runs the repair test with it on 60 distinct wrong and 60 distinct clean starts, at temperature 0.6 and then 1.0 (`eval/repair_test_mdm.py`, `docs/fix-mdm.md`). Training waits for its result.
 
+**Self-anchored pair (from 3 Dec).** The SDAR runs before 3 Dec scored the prior term of the likelihood reward with Qwen3-1.7B, a different model from the one in training, and that mismatch swamped the answer term. `QUEUE_SET=nar-fix-self` trains SDAR with sub-trajectory balance toward its own frozen untuned self times the answer term (`--prior self --likelihood-beta 2`), against GRPO on the answer term alone (`--prior none`). `docs/fix-nar.md` has the hypothesis and every setting.
+
 **The model's own errors.** `eval/own_errors.py` builds a second fix test from wrong GSM8K solutions that the untuned Qwen3-1.7B writes itself, locating each decisive line by resampling the model (no judge), and tests trained adapters on it. `notebooks/kaggle_own_errors.ipynb` builds the set on Kaggle (`docs/own-errors-test.md`).
 
 **Poisoning test.** The same script with `QUEUE_SET=poison` flips the reward on 25% or 10% of wrong starts, so a wrong answer earns 1 and a fix earns 0. It compares GRPO (T2) with trajectory balance on own attempts, with T3 as the check (`docs/poisoning-test.md`).

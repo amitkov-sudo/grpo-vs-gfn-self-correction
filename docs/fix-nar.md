@@ -127,3 +127,32 @@ The test takes about 30 to 45 minutes per setting on the L4, so about 1.5 hours 
 **A floor on answer length (2 Dec).** On Dream, both methods collapsed to empty answers within about 20 steps (`results/2026-12-02-mdm-pair.md`). An empty continuation scores about −56 under the likelihood reward, while writing the working scores −140 to −260, so the reward pays for skipping the work. SDAR can stop at any block start, so the same collapse threatens this pair. The repository owner approved a floor on 2 Dec. `FIX_MIN_NEW=32` (`--min-new 32`) allows no stop decision before 32 new tokens, in the repair test, in training for both methods and in evaluation. The reward is unchanged. Methods may still drift toward the shortest answer the floor allows; the logged `answer_tokens` shows whether they do. The pair's sampled evaluation now uses the training temperature (`--eval-temp`).
 
 **A weight on the reasoning term (3 Dec).** Rescoring the second repair test's answers showed why it failed. The term log p(Z | X) ranks a repair below a continuation that follows the planted step, since X holds that step. Dropping the term makes repairs win, but it also makes answers that doubt a correct step win on clean starts. `--prior-weight w` (`FIX_PRIOR_WEIGHT`) gives log R = w log p(Z | X) + log p(Y | X, Z) for both methods, at every stop point. On the saved answers, w = 0.1 made the picks repair 16 and 20 of 60 wrong starts (9.1 and 11.5 for a random pick). The picks then doubted a correct step on 12 and 9 of 60 clean starts, against about 30 for a random pick. The weight was chosen on those same answers, so the margin is optimistic. w = 1 is the reward of Hu et al. The pair runs 150 steps each under new names (`RUN_PREFIX=nar-fix-pw01-`).
+
+## The self-anchored pair (from 3 December 2026)
+
+The pair with the prior term weighted 0.1 (previous paragraph) did not launch. A prior raised to the power 0.1 makes the GFlowNet's target close to random text, since the target's spread comes from the prior. `QUEUE_SET=nar-fix-self` (`scripts/sagemaker/queue-nar-fix-self.env`) replaces it.
+
+**What was wrong.** Hu et al. (2024) score the reward with the model they train, frozen: the method "initializes the GFlowNet policy with a pretrained LLM and continues to train it with a reward objective that can be evaluated with the same LLM" (Section 1), and their policy is a LoRA copy of the reward model (Appendix B). Run A did the same. The SDAR runs scored log p(Z | X) with Qwen3-1.7B, a different model. SDAR's answers at temperature 0.6 cost about 2.8 nats per token under Qwen3, about 280 per answer. A right ending is worth a median 14.8 nats of log p(Y | X, Z) (176 starts with a right and a wrong answer, second repair test, rescored). So the reward mostly asked SDAR to write like Qwen3.
+
+**The reward now.** For the prefix before each block start,
+
+log R = log π_ref(prefix) + β log p(Y | X, prefix), with β = 2.
+
+- π_ref is SDAR with its adapter off at the sampling temperature 0.6: the probability of the sampled trajectory up to that block start, with its tokens (forced ones included) and its decisions to continue (`nar.reference_prefix`).
+- The answer term comes from the frozen Qwen3-1.7B with three worked examples, as before. It reads the prefix as text in its own tokenizer's encoding (`LikelihoodReward.answer_terms`).
+- The policy is SDAR at temperature 0.6, in sampling and in the loss. At step 0 it equals the prior, so the balance residuals hold only differences in the answer term and the stop terms. The reward temperature stays at 1, and the tempered half of the answers uses temperatures 0.5 to 0.8.
+
+**The comparison.** GRPO maximises log p(Y | X, Z) alone (`--prior none`), with the same sampler and the same answers after " Wait". It gets no prior term: a maximiser of prior times likelihood has no entropy term and collapses onto the prior's most likely text, as GRPO did on arithmetic and as both arms did on Dream.
+
+**Hypothesis.** A correctness reward does not charge for doubt, so a maximiser learns to doubt everywhere (run A: GRPO fixed most planted errors and opened a third to a half of the correct starts with doubt). The self-anchored target charges an explicit correction its cost c under the untuned policy (about 21 nats for " Wait" in run A) and repays it only where β times the gain in the answer term exceeds c. That happens on wrong starts, where a repair turns a wrong ending into a right one. The prediction: at the same fix rate, sub-trajectory balance raises fewer false alarms than GRPO, and β moves both. An estimate from the saved answers of the second repair test gives a fix rate of 0.26 to 0.47 against 0.06 untuned, with false alarms of 0.02 to 0.25, for β of 1 to 2 and c of 10 to 30. It rests on 8 answers per start and is optimistic.
+
+**Other settings.**
+- No length floor (`--min-new 0`). The floor answered a reward that paid for empty answers; under this reward an empty answer earns nothing. A floor would also leave the first 32 tokens out of the balance residuals, which start at the first block where a stop is allowed (`nar.stop_points`). The first tokens after the start are where a correction begins.
+- 150 steps of 8 starts with 8 answers, half after " Wait", random positions inside each block, run 0. LoRA, learning rate and the rest as in the trimmed pair.
+- Each step logs the mean answer term (`answer_ll`), the policy's drift from the untuned model on its own answers (`drift_own`), and the untuned model's log-probability of the first two blocks for answers after " Wait" and for own answers (`ref_first2_nudged`, `ref_first2_own`); their gap estimates −c.
+- Evaluations at steps 0, 50, 100 and 150 on the 60 test problems (greedy and 4 samples at temperature 0.6), and on all 269 at steps 0 and 150. No location test.
+- Two 2-step runs (`check-SubTB`, `check-GRPO`) go first, so a fault shows within half an hour.
+
+**Differences from Hu et al.** The prior is the trained model itself, as in the paper. The answer term comes from a second model, because SDAR gives no left-to-right likelihood for Y. The answer term carries the exponent β; the paper tempers the whole reward. The prior is a probability of a trajectory (an order of filling inside each block), with the uniform backward policy of `nar.py`.
+
+**Time and cost.** About 10.5 hours per arm on the L4 (200 seconds per step, an hour for each full evaluation), so about 22 hours with the checks. At $1.127 an hour that is about $25, and at most $31.60 under the 28-hour timer.

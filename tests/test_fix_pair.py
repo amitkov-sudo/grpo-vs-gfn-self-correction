@@ -64,3 +64,20 @@ def test_confidence_order_with_subtb_needs_no_nudge():
     assert a.repair_test == 8
     with pytest.raises(SystemExit):
         N.parse_args(["--task", "arith", "--sample-temp", "0.6"])
+
+
+def test_self_prior_goes_with_subtb_and_no_reward_temperature():
+    base = ["--task", "fix", "--nudge", "0.5", "--sample-temp", "0.6"]
+    temps = ["--reward-temp-start", "1", "--reward-temp-end", "1"]
+    a = N.parse_args(base + ["--method", "subtb", "--prior", "self", "--likelihood-beta", "2"] + temps)
+    assert a.prior == "self" and a.likelihood_beta == 2.0
+    a = N.parse_args(base + ["--method", "grpo", "--grpo-reward", "likelihood", "--prior", "none"])
+    assert a.prior == "none"
+    for bad in (base + ["--method", "subtb", "--prior", "self"],                                   # tempered reward
+                base + ["--method", "grpo", "--grpo-reward", "likelihood", "--prior", "self"] + temps,
+                base + ["--method", "subtb", "--prior", "none"] + temps,
+                base + ["--method", "grpo", "--prior", "none"],                                    # answer-check reward
+                base + ["--method", "subtb", "--prior", "self", "--prior-weight", "0.1"] + temps,
+                ["--task", "arith", "--prior", "self"] + temps):
+        with pytest.raises(SystemExit):
+            N.parse_args(bad)

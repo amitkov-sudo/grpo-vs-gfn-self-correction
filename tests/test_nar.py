@@ -316,3 +316,29 @@ def test_replay_at_a_temperature_reads_the_tempered_policy(sd):
     assert torch.allclose(tok, tok2, atol=1e-5) and torch.allclose(q, q2, atol=1e-5) and torch.allclose(c, c2, atol=1e-5)
     tok1, _, _ = nar.replay(sd, b, with_grad=False)
     assert not torch.allclose(tok, tok1)
+
+
+def test_reference_prefix_is_the_untuned_policy_whatever_the_adapter_holds(sd):
+    peft = pytest.importorskip("peft")
+    model = peft.get_peft_model(sd.model, peft.LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0,
+                                                          target_modules=["q_proj", "k_proj", "v_proj", "o_proj"]))
+    sdp = sdar.SDAR(model, None, sd.mask_id, sd.eos_ids)
+    b = nar.sample(sdp, PROMPT, 3, max_new=16, generator=_gen(21), temperature=0.6, forced=[{0: 13, 1: 14}, {}, {}])
+    ref = nar.reference_prefix(sdp, b, temperature=0.6)
+
+    def own():
+        tok, _, c = nar.replay(sdp, b, with_grad=False, temperature=0.6)
+        return nar.transitions(b, tok, c).double().cumsum(1)
+
+    # a new adapter is zero, so the policy is the untuned model: every prefix has the same probability under both
+    assert ref.shape == (3, b.n_blocks + 1) and float(ref[:, 0].abs().max()) == 0.0
+    assert torch.allclose(ref[:, 1:], own(), atol=1e-4)
+    # the forced tokens are priced: the reference at temperature 0.6 differs from the one at temperature 1
+    assert not torch.allclose(ref, nar.reference_prefix(sdp, b, temperature=1.0), atol=1e-3)
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if "lora_B" in name:
+                p.add_(0.1)
+    assert torch.allclose(nar.reference_prefix(sdp, b, temperature=0.6), ref, atol=1e-5)      # the adapter is ignored
+    assert not torch.allclose(ref[:, 1:], own(), atol=1e-3)                                   # the policy has moved
+    model.unload()

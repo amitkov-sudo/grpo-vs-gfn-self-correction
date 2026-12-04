@@ -36,6 +36,9 @@
 #                     FIX_SAMPLE_TEMP, FIX_ORDER, FIX_NUDGE, FIX_MIN_NEW (no stop before this many new tokens) and
 #                     FIX_PRIOR_WEIGHT (weight on log p(Z | X) in the reward)
 #                     set the same choices for the nar-fix-pair runs.
+#   nar-fix-self      the self-anchored SDAR pair (docs/fix-nar.md): sub-trajectory balance with the frozen untuned
+#                     SDAR as prior and FIX_BETA (default 2) on the answer term, against GRPO on the answer term
+#                     alone; temperature 0.6, half of each group after " Wait", 150 steps, run 0, two 2-step checks first.
 #   rescore           scores the second SDAR repair test's saved answers again under variants of the reward and
 #                     applies the same gate to each (eval/rescore_repair.py). No sampling, no training.
 #   nar-arith         the full arithmetic run of docs/arith-nar.md: the GFlowNet (N1), GRPO on the same reward (N2) and
@@ -169,6 +172,22 @@ case "$QUEUE_SET" in
         EXTRA=()
         SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-300}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
         PROMPTS=${PROMPTS:-8}; K=${K:-8}; MICRO_BATCH=${MICRO_BATCH_NAR:-2} ;;
+    nar-fix-self)
+        # docs/fix-nar.md, "The self-anchored pair": sub-trajectory balance toward the frozen untuned SDAR times the
+        # answer term, against GRPO on the answer term alone, with one sampler. Two 2-step checks run first, so a
+        # fault in either arm shows within half an hour of the start.
+        TRAINER=train/train_nar.py; NAR=1
+        REWARD_SHOTS=${REWARD_SHOTS:-3}
+        SUBTB_MAX_HOURS=${SUBTB_MAX_HOURS:-13}; GRPO_MAX_HOURS=${GRPO_MAX_HOURS:-13}
+        SHARED="--task fix --lora-rank 64 --lora-alpha 64 --lora-dropout 0.1 --weight-decay 0.01 --warmup 20 --grad-clip 1.0 --wrong-kind misread-first --exclude-reward-demos --eval-all-sc --tokens-per-step ${TPS:-2} --grad-checkpointing --save-checkpoints --resume --reward-shots $REWARD_SHOTS --nudge 0.5 --sample-temp 0.6 --eval-temp 0.6 --order random --min-new 0"
+        SUBTB="$SHARED --method subtb --prior self --likelihood-beta ${FIX_BETA:-2} --reward-temp-start 1.0 --reward-temp-end 1.0 --pf-temp-low 0.5 --pf-temp-high 0.8 --subtb-max-states 12"
+        GRPO="$SHARED --method grpo --grpo-reward likelihood --prior none"
+        TINY="--steps 2 --eval-every 0 --eval-n 2 --eval-samples 2 --eval-all-sc-n 2 --max-hours 0"
+        QUEUE=("check-SubTB:$SUBTB $TINY" "check-GRPO:$GRPO $TINY"
+               "SubTB-self:$SUBTB --max-hours $SUBTB_MAX_HOURS" "GRPO-answer:$GRPO --max-hours $GRPO_MAX_HOURS")
+        EXTRA=(--location-n 0)
+        SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-150}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
+        PROMPTS=${PROMPTS:-8}; K=${K:-8}; MICRO_BATCH=${MICRO_BATCH_NAR:-2} ;;
     rescore)
         # Rescores the second SDAR repair test's saved answers under variants of the reward (eval/rescore_repair.py).
         TRAINER=eval/rescore_repair.py; NAR=1
@@ -205,7 +224,7 @@ case "$QUEUE_SET" in
         SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-150}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
         PROMPTS=${PROMPTS:-4}; K=${K:-4}; MICRO_BATCH=${MICRO_BATCH_NAR:-4} ;;
     *)
-        echo "QUEUE_SET must be phase1, poison, attack, subtb, nar-fix, nar-fix-pair, nar-arith, nar-fix-repair, rescore, mdm-repair, mdm-pair or mdm-check"; exit 1 ;;
+        echo "QUEUE_SET must be phase1, poison, attack, subtb, nar-fix, nar-fix-pair, nar-arith, nar-fix-repair, nar-fix-self, rescore, mdm-repair, mdm-pair or mdm-check"; exit 1 ;;
 esac
 SEEDS=${SEEDS:-"0 1"}; STEPS=${STEPS:-60}; EVAL_EVERY=${EVAL_EVERY:-20}; EVAL_SAMPLES=${EVAL_SAMPLES:-8}
 if [ -n "$PROMPTS" ]; then EXTRA+=(--prompts "$PROMPTS"); fi
@@ -367,6 +386,8 @@ case "${1:-}" in
             "$RUN_PY" -m pytest -q tests/test_nar.py tests/test_arith.py tests/test_mdm.py
             case "$QUEUE_SET" in
                 rescore) smoke=(eval/rescore_repair.py --smoke --run smoke-rescore) ;;
+                nar-fix-self) smoke=(train/train_nar.py --smoke --task fix --method subtb --prior self --likelihood-beta 2
+                                     --reward-temp-start 1 --reward-temp-end 1 --nudge 0.5 --sample-temp 0.6) ;;
                 mdm-pair|mdm-check) smoke=(train/train_mdm.py --smoke --method tb --nudge 0.5 --run smoke-mdm-train) ;;
                 mdm-*) smoke=(eval/repair_test_mdm.py --smoke --run smoke-mdm) ;;
                 nar-fix*) smoke=(train/train_nar.py --smoke --task fix) ;;

@@ -200,6 +200,12 @@ class LikelihoodReward:
             out[i].append(prior_weight * float(z_terms[i][:p].sum()) + float(yt[p:].sum()))
         return out
 
+    def answer_terms(self, base, y, workings):
+        """log p(Y | X, Z) for each working Z (a token list): the answer sentence's log-probability on the full
+        vocabulary after X and Z, with no term for Z itself."""
+        terms = self._score(base, [list(z) + list(y) for z in workings], [len(z) for z in workings])
+        return [float(t[len(z):].sum()) for t, z in zip(terms, workings)]
+
 
 class CharTokenizer:
     """A character tokenizer for CPU tests and --smoke: ids below the tiny model's special ids."""

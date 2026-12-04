@@ -68,6 +68,13 @@ def parse_args(argv=None):
                    help="fix: temperature of the answers both methods draw (GRPO's own, SubTB's untempered half, the "
                         "nudged ones and the repair test's); SubTB's tempered half keeps --pf-temp-low/high. GRPO "
                         "replays at it, since it trains the sampler it draws from; SubTB replays at 1")
+    p.add_argument("--prior", choices=["judge", "self", "none"], default="judge",
+                   help="fix: the prior term of the likelihood reward. judge: log p(Z | X) under the reward model, "
+                        "weighted by --prior-weight. self: the frozen untuned policy's own log-probability of the "
+                        "sampled trajectory, as Hu et al. score with the model they train (--method subtb only). "
+                        "none: the answer term log p(Y | X, Z) alone (--method grpo --grpo-reward likelihood only)")
+    p.add_argument("--likelihood-beta", type=float, default=1.0,
+                   help="fix, --prior self: exponent on the answer term, log R = log prior + beta log p(Y | X, Z)")
     p.add_argument("--prior-weight", type=float, default=1.0,
                    help="fix: weight w on log p(Z | X) in the likelihood reward, log R = w log p(Z | X) + "
                         "log p(Y | X, Z); 1 is the reward of Hu et al. (docs/fix-nar.md)")
@@ -131,6 +138,17 @@ def parse_args(argv=None):
         p.error("--sample-temp, --order and --prior-weight are for --task fix")
     if not 0.0 <= a.prior_weight <= 1.0:
         p.error("--prior-weight must lie in [0, 1]")
+    if a.prior != "judge" and a.task != "fix":
+        p.error("--prior self and --prior none are for --task fix")
+    if a.prior == "self" and a.method != "subtb":
+        p.error("--prior self is for --method subtb: a maximiser of prior times likelihood has no entropy term and "
+                "collapses to the prior's most likely text")
+    if a.prior == "none" and not (a.method == "grpo" and a.grpo_reward == "likelihood"):
+        p.error("--prior none is for --method grpo --grpo-reward likelihood")
+    if a.prior != "judge" and (a.repair_test or a.prior_weight != 1.0):
+        p.error("--repair-test and --prior-weight go with --prior judge")
+    if a.likelihood_beta <= 0:
+        p.error("--likelihood-beta must be positive")
     if a.order == "confidence" and a.method == "subtb" and a.nudge and not a.repair_test:
         p.error("--order confidence with SubTB needs --nudge 0: a nudged answer's forced-first path is not the "
                 "policy's own under the confidence order, so its P_F would not be exact")
@@ -148,6 +166,9 @@ def parse_args(argv=None):
         a.eval_all_sc_n = 2 if a.eval_all_sc else 0
         a.save_every = 1
         a.repair_test_n = min(a.repair_test_n, 2)
+    if a.prior == "self" and (a.reward_temp_start != 1.0 or a.reward_temp_end != 1.0):
+        p.error("--prior self needs --reward-temp-start 1 --reward-temp-end 1: a reward temperature would temper the "
+                "prior too and move the target away from the untuned policy")
     a.n_nudge = round(a.k * a.nudge)
     if a.nudge and not 0 < a.n_nudge < a.k:
         p.error(f"--nudge {a.nudge} with --k {a.k} leaves no own or no nudged answers")
@@ -337,6 +358,7 @@ class Fix:
         self.reward = arith.LikelihoodReward(rm, rtok, "", None, self.r_eos, micro_batch=8)
         self.pf_temp = None
         self.nudged = []
+        self.n_on, self.diag, self.ref = 0, {}, None
 
     def items(self, rng, n):
         self.pf_temp = rng.uniform(self.a.pf_temp_low, self.a.pf_temp_high)   # one tempered temperature per step
@@ -368,13 +390,30 @@ class Fix:
                             pick=a.order)
                  for m, temp, forced in groups if m]
         self.nudged = [False] * n_own + [True] * a.n_nudge
+        self.n_on = groups[0][0]              # the leading samples: the policy's own at the sampling temperature
         return nar.concat(parts), "mixed", self.pf_temp
 
     def rewards(self, item, batch, answers, points):
         base = T.reward_prompt(self.rtok, self.ta, item)
         y = T.encode(self.rtok, self.a.answer_template.format(T.fmt_number(item["gold"])))
         lens = [[min(nar.prefix_len(batch, j), len(ans)) for j in pts] for ans, pts in zip(answers, points)]
-        return self.reward.log_rewards_ids(base, y, answers, lens, self.a.prior_weight)
+        a = self.a
+        self.diag, self.ref = {}, None
+        if a.prior == "judge":
+            return self.reward.log_rewards_ids(base, y, answers, lens, a.prior_weight)
+        # The answer term alone. The reward model reads each prefix as text in its own tokenizer's encoding: SDAR's
+        # sampler can split a word into unusual tokens (results/2026-12-02-sdar-repair-test2.md).
+        workings = [T.encode(self.rtok, self.text(ans[:p_])) for ans, ls in zip(answers, lens) for p_ in ls]
+        flat = iter(self.reward.answer_terms(base, y, workings))
+        ell = [[next(flat) for _ in ls] for ls in lens]
+        self.diag["answer_ll"] = sum(v[-1] for v in ell) / len(ell)
+        # The frozen untuned policy's log-probability of each prefix: the prior of --prior self, and for both
+        # priors the yardstick of how far training has moved the policy (question_step).
+        self.ref = nar.reference_prefix(self.policy, batch, temperature=a.sample_temp)
+        if a.prior == "none":
+            return ell
+        return [[float(self.ref[i, j]) + a.likelihood_beta * v for j, v in zip(pts, vals)]
+                for i, (pts, vals) in enumerate(zip(points, ell))]
 
     def text(self, ids):
         # The sampler never writes an id past the tokenizer (nar.real_vocab); the check here keeps one such id from
@@ -512,6 +551,7 @@ class Fix:
 def question_step(a, task, item, rng, step, scaler):
     """Loss for one problem or start, already backpropagated; returns its statistics."""
     policy = task.policy
+    policy.model.eval()                       # sample from the policy as it is, without LoRA dropout
     batch, kind, temp = task.batch(item, rng)
     answers = [batch.answer_ids(i) for i in range(batch.x.shape[0])]
     points = [nar.stop_points(batch, i, a.subtb_max_states or None) for i in range(len(answers))]
@@ -529,7 +569,17 @@ def question_step(a, task, item, rng, step, scaler):
     policy.model.train()
     tok_lp, q_lp, c_lp = nar.replay(policy, batch, allowed_ids=getattr(task, "allowed", None), with_grad=True,
                                     micro_batch=a.micro_batch,
-                                    temperature=a.sample_temp if a.method != "subtb" else 1.0)
+                                    temperature=a.sample_temp if a.method != "subtb" or a.prior == "self" else 1.0)
+    ref = getattr(task, "ref", None)
+    if ref is not None:                       # drift from the frozen untuned policy, and its price for " Wait"
+        stats.update(task.diag)
+        mine = nar.transitions(batch, tok_lp.detach(), c_lp.detach()).double().cpu().sum(1)
+        n_on = task.n_on
+        stats["drift_own"] = float((mine[:n_on] - ref[:n_on, -1]).mean())
+        nud = [i for i, x in enumerate(task.nudged) if x]
+        if nud:
+            stats["ref_first2_nudged"] = float(ref[nud, min(2, ref.shape[1] - 1)].mean())
+            stats["ref_first2_own"] = float(ref[:n_on, min(2, ref.shape[1] - 1)].mean())
     if a.method == "subtb":
         tr = reward_temp(a, step)
         log_f, seg, n_states = nar.subtb_inputs(batch, tok_lp, q_lp, c_lp, log_r, tr, a.subtb_max_states or None)
@@ -657,6 +707,9 @@ def summarize(a, rows):
         rec["pf_temp"] = rows[0]["temp"] if a.method == "subtb" else None
     if "reward_temp" in rows[0]:
         rec["reward_temp"] = rows[0]["reward_temp"]
+    for key in ("answer_ll", "drift_own", "ref_first2_nudged", "ref_first2_own"):
+        if any(key in r for r in rows):
+            rec[key] = mean(key)
     return rec
 
 
