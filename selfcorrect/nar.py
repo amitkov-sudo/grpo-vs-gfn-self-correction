@@ -49,6 +49,7 @@ class Batch:
     rec_tok_lp: torch.Tensor  # [n, J] sum of the token log-probabilities at temperature 1, as the sampler saw them
     rec_stop_lp: torch.Tensor  # [n, J] log q (stop) or log (1 - q) (continue) at temperature 1, 0 without a decision
     temperature: float
+    ended: torch.Tensor = None  # [n] bool, the sampler's end_fn ended the sample (a forced end, like the length limit)
 
     @property
     def n_blocks(self):
@@ -116,7 +117,7 @@ def _block_mask(n_blocks, block, device):
 
 @torch.no_grad()
 def sample(sd, prompt_ids, n, max_new, temperature=1.0, allowed_ids=None, forced=None, min_new=0, generator=None,
-           tokens_per_step=1, pick="random"):
+           tokens_per_step=1, pick="random", end_fn=None):
     """Draw n trajectories for one prompt at the given temperature (0: greedy, for evaluation).
 
     pick: how a step picks its positions inside the block. "random": uniformly among the free positions (P_B
@@ -129,6 +130,10 @@ def sample(sd, prompt_ids, n, max_new, temperature=1.0, allowed_ids=None, forced
     and never stops while any are pending. The trajectory records them like any other fill, so replay() scores them
     under P_F, and a stop decision before them still counts (as a decision to continue).
     min_new: no stop decision before this many tokens follow the prompt.
+    end_fn: optional function of a sample's generated token ids. At each block start after the first it reads the
+    tokens written so far, and True ends the sample there with no stop decision: a forced end set by the task, which
+    the trajectory records like the length limit (terminated False, its last block the one before). The fix task
+    ends an answer at its first complete answer statement this way.
     Greedy decoding stops when q >= 0.5, fills the most confident positions first and takes each position's most
     likely token, the way SDAR's own sampler decodes; its trajectories are for evaluation, not for replay.
     """
@@ -165,6 +170,8 @@ def sample(sd, prompt_ids, n, max_new, temperature=1.0, allowed_ids=None, forced
     rec_tok = torch.zeros(n, n_slots, dtype=torch.float64)
     rec_stop = torch.zeros(n, n_slots, dtype=torch.float64)
     done = torch.zeros(n, dtype=torch.bool)
+    ended = torch.zeros(n, dtype=torch.bool)
+    ended_at = torch.zeros(n, dtype=torch.long)
     cache = DynamicCache()
     if first > 0:
         model(x[:, :first * B], attention_mask=_block_mask(first, B, dev)[None], use_cache=True, store_kv=True,
@@ -174,6 +181,14 @@ def sample(sd, prompt_ids, n, max_new, temperature=1.0, allowed_ids=None, forced
     for j in range(n_slots):
         b = first + j
         sl = slice(b * B, (b + 1) * B)
+        if end_fn is not None and j > 0:
+            ahead = (forced_tok[:, b * B:] >= 0).any(1).cpu()
+            for i in range(n):
+                if not done[i] and not ahead[i] and end_fn(x[i, P:b * B].tolist()):
+                    done[i], ended[i], ended_at[i] = True, True, j
+            if bool(done.all()):
+                used = j
+                break
         cur = x[:, sl].clone()
         free = (cur == mask_id) & ~fixed[:, sl]
         dd = done.to(dev)
@@ -255,11 +270,13 @@ def sample(sd, prompt_ids, n, max_new, temperature=1.0, allowed_ids=None, forced
     idx = torch.arange(used).expand(n, -1)
     stop_at = torch.where(stopped[:, :used], idx, torch.full_like(idx, used)).min(1).values
     end_block = torch.where(terminated, stop_at, torch.full_like(stop_at, used - 1))
+    end_block = torch.where(ended, ended_at - 1, end_block)
     return Batch(x=x[:, :(first + used) * B].cpu(), fixed=fixed[:, :(first + used) * B].cpu(), prompt_len=P,
                  block=B, first_block=first, order=order[:, :used], step_of=step_of[:, :used],
                  n_filled=n_filled[:, :used], stop_eval=stop_eval[:, :used], stopped=stopped[:, :used],
                  stop_pos=stop_pos[:, :used], terminated=terminated, end_block=end_block,
-                 rec_tok_lp=rec_tok[:, :used], rec_stop_lp=rec_stop[:, :used], temperature=temperature)
+                 rec_tok_lp=rec_tok[:, :used], rec_stop_lp=rec_stop[:, :used], temperature=temperature,
+                 ended=ended)
 
 
 def _block_start(batch, i, j, mask_id):
@@ -394,12 +411,13 @@ def reference_prefix(sd, batch, temperature=1.0, micro_batch=4):
 
 @torch.no_grad()
 def reference_terms(sd, batch, temperature=1.0, micro_batch=4):
-    """reference_prefix's [n, J + 1] table, and [n] the frozen untuned policy's log-probability of each whole
-    trajectory with its stop decision (seq_logp under the untuned policy), from one replay."""
+    """From one replay under the frozen untuned policy: reference_prefix's [n, J + 1] table; [n] its log-probability
+    of each whole trajectory with its stop decision (seq_logp); and [n, J] its log-probability of stopping at the
+    start of block j, 0 where the sample took no decision there."""
     tok, q, c = replay(sd, batch, with_grad=False, micro_batch=micro_batch, adapter_off=True, temperature=temperature)
     trans = transitions(batch, tok, c).double().cpu()
     prefix = torch.cat([torch.zeros(trans.shape[0], 1, dtype=torch.float64), trans.cumsum(1)], 1)
-    return prefix, seq_logp(batch, tok, q, c).double().cpu()
+    return prefix, seq_logp(batch, tok, q, c).double().cpu(), q.double().cpu()
 
 
 def taken(batch, q_lp, c_lp):
@@ -524,7 +542,9 @@ def concat(batches):
                  n_filled=cat("n_filled", J, 0), stop_eval=cat("stop_eval", J, False), stopped=cat("stopped", J, False),
                  stop_pos=cat("stop_pos", J, -1), terminated=torch.cat([b.terminated for b in batches]),
                  end_block=torch.cat([b.end_block for b in batches]), rec_tok_lp=cat("rec_tok_lp", J, 0.0),
-                 rec_stop_lp=cat("rec_stop_lp", J, 0.0), temperature=batches[0].temperature)
+                 rec_stop_lp=cat("rec_stop_lp", J, 0.0), temperature=batches[0].temperature,
+                 ended=torch.cat([b.ended if b.ended is not None else torch.zeros(b.x.shape[0], dtype=torch.bool)
+                                  for b in batches]))
 
 
 def stop_points(batch, i, max_states=None):

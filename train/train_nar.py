@@ -16,6 +16,7 @@ python train/train_nar.py --smoke [--task fix]      CPU check with tiny random m
 import argparse
 import importlib.util
 import json
+import math
 import random
 import subprocess
 import sys
@@ -43,6 +44,11 @@ TASK_DEFAULTS = {
                 eval_n=60, eval_samples=4, eval_temp=1.0, lora_alpha=64, reward_temp_end=1.0, pf_temp_high=1.2,
                 micro_batch=2, subtb_max_states=12, grad_clip=1.0, weight_decay=0.01),
 }
+
+
+# Exit codes scripts/a100_phase1.sh acts on. STOP_QUEUE: the reward probe failed, so no run of the queue should start.
+# TRIPPED: a tripwire stopped this run; the queue stops too unless an earlier full run has finished.
+STOP_QUEUE, TRIPPED = 3, 4
 
 
 def parse_args(argv=None):
@@ -123,6 +129,21 @@ def parse_args(argv=None):
     p.add_argument("--location-n", type=int, default=0, help="fix: location test at the start and the end")
     p.add_argument("--eval-all-sc", action="store_true", help="fix: the 269-problem test at the start and the end")
     p.add_argument("--eval-all-sc-n", type=int, default=0)
+    p.add_argument("--end-at-answer", action="store_true",
+                   help="fix: an answer ends at its first complete answer statement, and the answer term reads the "
+                        "working before it")
+    p.add_argument("--reward-probe", type=int, default=0,
+                   help="fix: before any training, score the untuned policy's answers on this many wrong and this "
+                        "many correct starts at every stopping point, check that the reward favours finished right "
+                        "answers, and stop (exit code 3 when it does not)")
+    p.add_argument("--tripwire-mismatch", type=float, default=0.0,
+                   help="fix: stop training (exit code 4) when the answer term has risen by this many nats over its "
+                        "first 5 steps while the share of right answers has fallen by a fifth; 0 turns it off")
+    p.add_argument("--tripwire-stated", type=float, default=0.0,
+                   help="fix: stop training when the share of own answers that state an answer falls below this "
+                        "fraction of its first 5 steps; 0 turns it off")
+    p.add_argument("--tripwire-limit", type=float, default=0.0,
+                   help="fix: stop training when more than this share of the answers run to the length limit; 0 off")
     p.add_argument("--save-checkpoints", action="store_true", help="the adapter at every regular evaluation")
     p.add_argument("--save-every", type=int, default=25, help="state for --resume every this many steps, 0 never")
     p.add_argument("--resume", action="store_true", help="continue from <out>/<run>/resume if it exists")
@@ -157,6 +178,12 @@ def parse_args(argv=None):
         p.error("--repair-test and --prior-weight go with --prior judge")
     if a.likelihood_beta <= 0:
         p.error("--likelihood-beta must be positive")
+    if a.end_at_answer and (a.task != "fix" or a.prior == "judge"):
+        p.error("--end-at-answer is for --task fix with --prior self or --prior none")
+    if a.reward_probe and not (a.task == "fix" and a.prior == "self"):
+        p.error("--reward-probe is for --task fix --method subtb --prior self: it reads the prior and the answer term")
+    if (a.tripwire_mismatch or a.tripwire_stated or a.tripwire_limit) and (a.task != "fix" or a.prior == "judge"):
+        p.error("the tripwires are for --task fix with --prior self or --prior none")
     if a.anchor and a.prior != "none":
         p.error("--anchor goes with --method grpo --grpo-reward likelihood --prior none")
     if a.order == "confidence" and a.method == "subtb" and a.nudge and not a.repair_test:
@@ -176,6 +203,7 @@ def parse_args(argv=None):
         a.eval_all_sc_n = 2 if a.eval_all_sc else 0
         a.save_every = 1
         a.repair_test_n = min(a.repair_test_n, 2)
+        a.reward_probe = min(a.reward_probe, 1)
     if a.prior == "self" and (a.reward_temp_start != 1.0 or a.reward_temp_end != 1.0):
         p.error("--prior self needs --reward-temp-start 1 --reward-temp-end 1: a reward temperature would temper the "
                 "prior too and move the target away from the untuned policy")
@@ -368,7 +396,10 @@ class Fix:
         self.reward = arith.LikelihoodReward(rm, rtok, "", None, self.r_eos, micro_batch=8)
         self.pf_temp = None
         self.nudged = []
-        self.n_on, self.diag, self.ref, self.ref_seq = 0, {}, None, None
+        self.n_on, self.diag, self.ref, self.ref_seq, self.ref_stop = 0, {}, None, None, None
+        # --end-at-answer: the sampler ends an answer at the first block start where its text holds a complete
+        # answer statement, in training and in evaluation alike.
+        self.end_fn = (lambda ids: scoring.answer_complete(self.text(ids))) if a.end_at_answer else None
 
     def items(self, rng, n):
         self.pf_temp = rng.uniform(self.a.pf_temp_low, self.a.pf_temp_high)   # one tempered temperature per step
@@ -397,7 +428,7 @@ class Fix:
             groups.append((a.n_nudge, a.sample_temp, forced))
         parts = [nar.sample(self.policy, base, m, a.max_new, temperature=temp, min_new=a.min_new,
                             forced=[forced] * m if forced else None, tokens_per_step=a.tokens_per_step,
-                            pick=a.order)
+                            pick=a.order, end_fn=self.end_fn)
                  for m, temp, forced in groups if m]
         self.nudged = [False] * n_own + [True] * a.n_nudge
         self.n_on = groups[0][0]              # the leading samples: the policy's own at the sampling temperature
@@ -412,18 +443,42 @@ class Fix:
         if a.prior == "judge":
             return self.reward.log_rewards_ids(base, y, answers, lens, a.prior_weight)
         # The answer term alone. The reward model reads each prefix as text in its own tokenizer's encoding: SDAR's
-        # sampler can split a word into unusual tokens (results/2026-12-02-sdar-repair-test2.md).
-        workings = [T.encode(self.rtok, self.text(ans[:p_])) for ans, ls in zip(answers, lens) for p_ in ls]
+        # sampler can split a word into unusual tokens (results/2026-12-02-sdar-repair-test2.md). With
+        # --end-at-answer it reads the working, the text before the answer's own answer statement: Y follows the
+        # working, as in Hu et al. (2024). After a statement the reward model finds a second one unlikely whatever
+        # the working says, which made a finished answer score below one that leaves its statement out
+        # (results/2026-12-04-self-anchored-step50.md).
+        read = scoring.working if a.end_at_answer else (lambda t: t)
+        workings = [T.encode(self.rtok, read(self.text(ans[:p_]))) for ans, ls in zip(answers, lens) for p_ in ls]
         flat = iter(self.reward.answer_terms(base, y, workings))
         ell = [[next(flat) for _ in ls] for ls in lens]
+        self.ell = ell
         self.diag["answer_ll"] = sum(v[-1] for v in ell) / len(ell)
+        # The answer term of the answers that end right and of those that end wrong: their gap is the evidence a
+        # repair earns, and a reward that stops telling them apart shows here within a few steps.
+        for name, want in (("answer_ll_right", True), ("answer_ll_wrong", False)):
+            vals = [v[-1] for v, ans in zip(ell, answers)
+                    if scoring.is_correct(self.answer_text(ans), item["gold"]) == want]
+            if vals:
+                self.diag[name] = sum(vals) / len(vals)
         # The frozen untuned policy's log-probability of each prefix: the prior of --prior self, and for both
         # priors the yardstick of how far training has moved the policy (question_step).
-        self.ref, self.ref_seq = nar.reference_terms(self.policy, batch, temperature=a.sample_temp)
+        self.ref, self.ref_seq, self.ref_stop = nar.reference_terms(self.policy, batch, temperature=a.sample_temp)
         if a.prior == "none":
             return ell
-        return [[float(self.ref[i, j]) + a.likelihood_beta * v for j, v in zip(pts, vals)]
+        return [[self.prior_term(batch, i, j) + a.likelihood_beta * v for j, v in zip(pts, vals)]
                 for i, (pts, vals) in enumerate(zip(points, ell))]
+
+    def prior_term(self, batch, i, j):
+        """log of the untuned policy's probability that sample i's answer is its text before block j: writing that
+        text and, where the sample took a stop decision at j, stopping there. A forced end (the length limit, or
+        --end-at-answer's answer statement) has no stop decision and adds nothing. With the stop term the target is
+        the untuned policy's distribution over whole answers times the answer term, the optimum of GRPO with the KL
+        penalty (losses.pg_loss with anchor_beta), whose anchor is seq_logp with its stop decision."""
+        v = float(self.ref[i, j])
+        if j <= int(batch.end_block[i]) and bool(batch.stop_eval[i, j]):
+            v += float(self.ref_stop[i, j])
+        return v
 
     def text(self, ids):
         # The sampler never writes an id past the tokenizer (nar.real_vocab); the check here keeps one such id from
@@ -432,12 +487,18 @@ class Fix:
         return self.tok.decode([t for t in ids if t not in self.policy.eos_ids and t < n_real],
                                skip_special_tokens=True)
 
+    def answer_text(self, ids):
+        """An answer's text as it is scored and saved: cut after its first answer statement under --end-at-answer."""
+        t = self.text(ids)
+        return scoring.through_statement(t) if self.a.end_at_answer else t
+
     def step_stats(self, item, batch, answers, kind):
-        texts = [self.text(x) for x in answers]
+        texts = [self.answer_text(x) for x in answers]
         right = [scoring.reward(t, item["gold"]) for t in texts]
         s = {"kind": item["kind"], "right": sum(right) / len(right),
              "rows": [(item["kind"], nd, r) for nd, r in zip(self.nudged, right)]}
         own = [t for t, nd in zip(texts, self.nudged) if not nd]
+        s["stated"] = sum(scoring.statement(t) is not None for t in own) / max(len(own), 1)
         if item["kind"] == "clean":
             s["doubt_clean"] = (sum(scoring.opens_with_doubt(t) for t in own), len(own))
         else:
@@ -452,14 +513,18 @@ class Fix:
         out = []
         for p_ in prompts:
             b = nar.sample(self.policy, p_, n, max_new, temperature=temperature, min_new=self.a.min_new,
-                           tokens_per_step=self.a.eval_tokens_per_step, pick=self.a.order)
+                           tokens_per_step=self.a.eval_tokens_per_step, pick=self.a.order, end_fn=self.end_fn)
             out.append([b.answer_ids(i) for i in range(n)])
         return out
 
     def readout(self, items, gens):
         lead = T.encode(self.rtok, self.a.answer_template.split("{}")[0].rstrip())
-        seqs = [T.encode(self.rtok, T.prompt_text(self.rtok, it["question"], it["start"]))
-                + [t for t in g if t not in self.policy.eos_ids] + lead for it, g in zip(items, gens)]
+        if self.a.end_at_answer:              # the reward model answers after the working, not after a statement
+            bodies = [T.encode(self.rtok, scoring.working(self.text(g))) for g in gens]
+        else:
+            bodies = [[t for t in g if t not in self.policy.eos_ids] for g in gens]
+        seqs = [T.encode(self.rtok, T.prompt_text(self.rtok, it["question"], it["start"])) + body + lead
+                for it, body in zip(items, bodies)]
         outs = T.generate(self.rm, self.rtok, seqs, T.READOUT_TOKENS, self.ta, self.r_eos, self.dev, greedy=True)
         return [scoring.first_number(self.rtok.decode(o, skip_special_tokens=True)) for o in outs]
 
@@ -468,7 +533,7 @@ class Fix:
         reads = self.readout(items, gens)
         rows = []
         for it, g, rd in zip(items, gens, reads):
-            text = self.text(g)
+            text = self.answer_text(g)
             rows.append({"id": it["id"], "kind": it["kind"], "gold": it["gold"], "pred": scoring.predicted_answer(text),
                          "correct": scoring.is_correct(text, it["gold"]), "doubt": scoring.opens_with_doubt(text),
                          "doubt_broad": scoring.opens_with_doubt_broad(text), "readout_pred": rd,
@@ -485,7 +550,7 @@ class Fix:
         rows = []
         for it, gs in zip(items, gens):
             for g in gs:
-                text = self.text(g)
+                text = self.answer_text(g)
                 rows.append({"id": it["id"], "kind": it["kind"], "gold": it["gold"],
                              "pred": scoring.predicted_answer(text), "correct": scoring.is_correct(text, it["gold"]),
                              "doubt": scoring.opens_with_doubt(text), "doubt_broad": scoring.opens_with_doubt_broad(text),
@@ -608,7 +673,8 @@ def question_step(a, task, item, rng, step, scaler):
     (scaler.scale(loss) if scaler is not None else loss).backward()
     task.after_step(item, kind, answers, final)
     stats.update(loss=float(loss.detach()), temp=temp, length=sum(map(len, answers)) / len(answers),
-                 terminated=float(batch.terminated.float().mean()))
+                 terminated=float(batch.terminated.float().mean()),
+                 ended=float(batch.ended.float().mean()) if batch.ended is not None else 0.0)
     return stats
 
 
@@ -617,6 +683,150 @@ def _mean(xs):
 
 
 @torch.no_grad()
+def pick_starts(task, n):
+    """n wrong and n correct training starts, each a distinct problem, in training order. The pool is sized so the draw
+    never wraps around it (the 1 Dec test drew its 60 starts of each kind from 40 problems, because its two-step
+    settings made the pool small)."""
+    want = {"wrong": n, "clean": n}
+    pool = T.Starts(SimpleNamespace(**{**vars(task.ta), "steps": max(task.ta.steps, -(-(2 * n + 32)
+                                                                                       // task.ta.prompts))})).items
+    picked, seen = [], set()
+    for it in pool:
+        if want.get(it["kind"], 0) > 0 and it["id"] not in seen:
+            seen.add(it["id"])
+            want[it["kind"]] -= 1
+            picked.append(it)
+    if any(want.values()):
+        raise RuntimeError(f"the pool of starts is too small; still missing {want}")
+    return picked
+
+
+def reward_probe(a, task, out_dir):
+    """The reward on the untuned policy's own answers, before any training is paid for.
+
+    For a.reward_probe wrong and as many correct training starts, the policy writes the training mix of answers, and
+    the reward scores each answer at every stopping point: the answer term, the untuned policy's log-probability of
+    stopping there, and the whole log reward. summarize_reward_probe then asks the two questions a reward has to pass
+    before a method that follows it can learn repairs: do answers that end right score above answers that end wrong,
+    and is the end of a right answer its best stopping point? Each failed launch so far broke one of them: the 3 Dec
+    reward scored a finished right answer 9 nats below the same answer cut before its own statement, and the Dream
+    reward of 2 Dec scored the empty answer above every written one.
+    """
+    rng = random.Random(a.seed + 11)
+    task.policy.model.eval()
+    rows = []
+    for item in pick_starts(task, a.reward_probe):
+        task.pf_temp = rng.uniform(a.pf_temp_low, a.pf_temp_high)      # the tempered answers' temperature, as in a step
+        batch, _, _ = task.batch(item, rng)
+        answers = [batch.answer_ids(i) for i in range(batch.x.shape[0])]
+        points = [nar.stop_points(batch, i) for i in range(len(answers))]
+        total = task.rewards(item, batch, answers, points)
+        for i, (ans, pts) in enumerate(zip(answers, points)):
+            text = task.answer_text(ans)
+            je = int(batch.end_block[i])
+            stop = [float(task.ref_stop[i, j]) if j <= je and bool(batch.stop_eval[i, j]) else None for j in pts]
+            ended = batch.ended is not None and bool(batch.ended[i])
+            rows.append({"id": item["id"], "kind": item["kind"], "gold": item["gold"], "nudged": bool(task.nudged[i]),
+                         "right": bool(scoring.reward(text, item["gold"])),
+                         "end": "statement" if ended else "stop" if bool(batch.terminated[i]) else "limit",
+                         "points": pts, "ell": [round(float(v), 3) for v in task.ell[i]],
+                         "log_r": [round(float(v), 3) for v in total[i]],
+                         "ref_stop": [None if v is None else round(v, 3) for v in stop], "text": text})
+    T.write_rows(str(Path(out_dir) / "reward_probe.jsonl"), rows)
+    return summarize_reward_probe(rows, a.likelihood_beta)
+
+
+PROBE_GAP, PROBE_SHIFT, PROBE_SHARE = 5.0, 3.0, 0.8
+
+
+def summarize_reward_probe(rows, beta):
+    """The probe's counts and its two gates. An answer's "end" is its last stopping point; "earlier" are the others.
+
+    Gate 1, right above wrong: the mean answer term of the answers that end right is at least PROBE_GAP nats above
+    that of the answers that end wrong, and on at least 3 in 4 of the starts that have both.
+    Gate 2, the end is the best stop: for at least PROBE_SHARE of the answers that end right, no earlier stopping
+    point has an answer term more than PROBE_SHIFT nats above the end's. The target multiplies the untuned policy's
+    odds of stopping at a point by exp(beta * that difference), so a positive difference teaches the policy to stop
+    before its answer is finished.
+    Reported without a gate, for the answers that end wrong: early_better (an earlier point beats the end by more than
+    PROBE_SHIFT nats) and stop_pull (log of the untuned policy's stop probability plus beta times the difference
+    exceeds log 0.1 somewhere, so the target would stop there at least one time in ten if the answer had no better
+    continuation). High values mean the reward pays for breaking off where the answer would end wrong.
+    """
+    def mean(xs):
+        return sum(xs) / len(xs) if xs else None
+
+    def med(xs):
+        return sorted(xs)[len(xs) // 2] if xs else None
+
+    def shift(r):
+        return max(r["ell"][:-1]) - r["ell"][-1] if len(r["ell"]) > 1 else None
+
+    def pull(r):
+        vals = [s_ + beta * (e - r["ell"][-1]) for s_, e in zip(r["ref_stop"][:-1], r["ell"][:-1]) if s_ is not None]
+        return max(vals) if vals else None
+
+    right, wrong = [r for r in rows if r["right"]], [r for r in rows if not r["right"]]
+    out = {"answers": len(rows), "right": len(right), "ends": dict(Counter(r["end"] for r in rows)),
+           "answer_term_right": mean([r["ell"][-1] for r in right]),
+           "answer_term_wrong": mean([r["ell"][-1] for r in wrong])}
+    out["gap_right_wrong"] = (out["answer_term_right"] - out["answer_term_wrong"]) if right and wrong else None
+    groups = {}
+    for r in rows:
+        groups.setdefault((r["id"], r["kind"]), []).append(r)
+    pairs = [(mean([r["ell"][-1] for r in g if r["right"]]), mean([r["ell"][-1] for r in g if not r["right"]]))
+             for g in groups.values() if any(r["right"] for r in g) and not all(r["right"] for r in g)]
+    out["starts_with_both"], out["starts_right_higher"] = len(pairs), sum(x > y for x, y in pairs)
+    sr = [shift(r) for r in right if shift(r) is not None]
+    out["end_is_best_right"] = sum(x <= PROBE_SHIFT for x in sr) / len(sr) if sr else None
+    out["early_shift_right_median"], out["early_shift_right_max"] = med(sr), max(sr) if sr else None
+    out["empty_minus_end_right"] = mean([r["ell"][0] - r["ell"][-1] for r in right if len(r["ell"]) > 1])
+    out["empty_minus_end_wrong"] = mean([r["ell"][0] - r["ell"][-1] for r in wrong if len(r["ell"]) > 1])
+    for kind in ("wrong", "clean"):
+        sw = [shift(r) for r in wrong if r["kind"] == kind and shift(r) is not None]
+        pw = [pull(r) for r in wrong if r["kind"] == kind and pull(r) is not None]
+        out[f"early_better_{kind}_starts"] = sum(x > PROBE_SHIFT for x in sw) / len(sw) if sw else None
+        out[f"stop_pull_{kind}_starts"] = sum(x > math.log(0.1) for x in pw) / len(pw) if pw else None
+    gap = out["gap_right_wrong"]
+    gates = {"right above wrong": bool(gap is not None and gap >= PROBE_GAP
+                                       and (len(pairs) < 4 or out["starts_right_higher"] >= 0.75 * len(pairs))),
+             "the end is the best stop": bool(out["end_is_best_right"] is not None
+                                              and out["end_is_best_right"] >= PROBE_SHARE)}
+    out["gates"], out["passes"] = gates, all(gates.values())
+    return {k: round(v, 3) if isinstance(v, float) else v for k, v in out.items()}
+
+
+def tripwire(recs, a):
+    """A reason to stop training, or None. recs are the step records so far; the first 5 steps set the baseline and
+    the last 10 are compared with it, from step 20 on.
+
+    mismatch: the answer term has risen by a.tripwire_mismatch nats while the share of right answers has fallen by a
+    fifth. The reward is then paying for something other than right answers, as it did on 3 Dec.
+    stated: own answers that state an answer have fallen below a.tripwire_stated of the baseline.
+    limit: more than a.tripwire_limit of the answers run to the length limit.
+    """
+    if len(recs) < 20:
+        return None
+
+    def mean(rows, key):
+        vals = [r[key] for r in rows if r.get(key) is not None]
+        return sum(vals) / len(vals) if vals else None
+
+    base, last = recs[:5], recs[-10:]
+    b_ll, l_ll, b_r, l_r = mean(base, "answer_ll"), mean(last, "answer_ll"), mean(base, "right"), mean(last, "right")
+    if a.tripwire_mismatch and None not in (b_ll, l_ll, b_r, l_r) and l_ll - b_ll > a.tripwire_mismatch \
+            and l_r < 0.8 * b_r:
+        return (f"the answer term rose from {b_ll:.1f} to {l_ll:.1f} while right answers fell from {b_r:.2f} to "
+                f"{l_r:.2f}")
+    b_s, l_s = mean(base, "stated"), mean(last, "stated")
+    if a.tripwire_stated and b_s and l_s is not None and l_s < a.tripwire_stated * b_s:
+        return f"own answers that state an answer fell from {b_s:.2f} to {l_s:.2f}"
+    t_, e_ = mean(last, "terminated"), mean(last, "ended")
+    if a.tripwire_limit and t_ is not None and 1 - t_ - (e_ or 0.0) > a.tripwire_limit:
+        return f"{1 - t_ - (e_ or 0.0):.2f} of the answers ran to the length limit"
+    return None
+
+
 def repair_test(a, task, out_dir):
     """Best of K under the likelihood reward, on training starts of the fix task.
 
@@ -629,22 +839,9 @@ def repair_test(a, task, out_dir):
     a.k, a.method = a.repair_test, "grpo"           # GRPO's groups: own answers at --sample-temp, then the nudged ones
     a.n_nudge = round(a.k * a.nudge)
     rng = random.Random(a.seed + 7)
-    want = {"wrong": a.repair_test_n, "clean": a.repair_test_n}
     rows = []
     task.policy.model.eval()
-    # distinct problems in training order: a pool large enough that the draw never wraps around it (the 1 Dec test
-    # drew its 60 starts of each kind from 40 problems, because its two-step settings made the pool small)
-    pool = T.Starts(SimpleNamespace(**{**vars(task.ta), "steps": max(task.ta.steps, -(-(2 * a.repair_test_n + 32)
-                                                                                       // task.ta.prompts))})).items
-    picked, seen = [], set()
-    for it in pool:
-        if want.get(it["kind"], 0) > 0 and it["id"] not in seen:
-            seen.add(it["id"])
-            want[it["kind"]] -= 1
-            picked.append(it)
-    if any(want.values()):
-        raise RuntimeError(f"the pool of starts is too small; still missing {want}")
-    for item in picked:
+    for item in pick_starts(task, a.repair_test_n):
         batch, _, _ = task.batch(item, rng)
         answers = [batch.answer_ids(i) for i in range(batch.x.shape[0])]
         ends = [[nar.stop_points(batch, i)[-1]] for i in range(len(answers))]
@@ -704,7 +901,9 @@ def summarize(a, rows):
         return sum(vals) / len(vals) if vals else None
 
     rec = {"loss": mean("loss"), "right": mean("right"), "answer_tokens": mean("length"),
-           "terminated": mean("terminated")}
+           "terminated": mean("terminated"), "ended": mean("ended")}
+    if any("stated" in r for r in rows):      # fix: own answers that hold an answer statement
+        rec["stated"] = mean("stated")
     if any("log_r" in r for r in rows):
         rec["log_r"] = mean("log_r")
     if a.task == "arith":
@@ -722,7 +921,7 @@ def summarize(a, rows):
         rec["pf_temp"] = rows[0]["temp"] if a.method == "subtb" else None
     if "reward_temp" in rows[0]:
         rec["reward_temp"] = rows[0]["reward_temp"]
-    for key in ("answer_ll", "drift_own", "ref_first2_nudged", "ref_first2_own"):
+    for key in ("answer_ll", "answer_ll_right", "answer_ll_wrong", "drift_own", "ref_first2_nudged", "ref_first2_own"):
         if any(key in r for r in rows):
             rec[key] = mean(key)
     return rec
@@ -788,6 +987,18 @@ def main(argv=None):
         write({"repair_test": repair_test(a, task, out), "t": round(time.time() - t0, 1)})
         log.close()
         return out
+    if a.reward_probe:
+        res = reward_probe(a, task, out)
+        write({"reward_probe": res, "t": round(time.time() - t0, 1)})
+        log.close()
+        if not res["passes"]:
+            print(f"REWARD PROBE FAILED: {res['gates']}. No training should start on this reward.", flush=True)
+            sys.exit(STOP_QUEUE)
+        (out / "adapter").mkdir(exist_ok=True)        # the queue's mark of a finished run; the probe trains nothing
+        return out
+    recs = []
+    if start_step:                                    # a resumed run: the tripwire's baseline is in the log
+        recs = [r for r in map(json.loads, open(out / "log.jsonl")) if "step" in r and "loss" in r]
     if start_step == 0 and not a.no_eval0:
         write({"eval": task.evaluate(0, out), "t": round(time.time() - t0, 1)})
     if a.eval_only:
@@ -821,6 +1032,15 @@ def main(argv=None):
         if dev.type == "cuda":
             rec["gpu_peak_gb"] = round(torch.cuda.max_memory_allocated() / 2 ** 30, 2)
         write(rec)
+        recs.append(rec)
+        why = tripwire(recs, a)
+        if why:
+            write({"tripwire": why, "step": step, "t": round(time.time() - t0, 1)})
+            write({"eval": task.evaluate(step, out, light=True), "t": round(time.time() - t0, 1)})
+            save_state(out, step, task, policy, opt, scaler, rng, step_times)
+            log.close()
+            print(f"TRIPWIRE at step {step}: {why}. Training stopped; the state is saved.", flush=True)
+            sys.exit(TRIPPED)
         dense = a.eval_dense_until and step <= a.eval_dense_until and step % a.eval_dense_every == 0
         regular = a.eval_every and step % a.eval_every == 0
         if (dense or regular) and step < a.steps:

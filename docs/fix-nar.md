@@ -138,9 +138,9 @@ The pair with the prior term weighted 0.1 (previous paragraph) did not launch. A
 
 log R = log π_ref(prefix) + β log p(Y | X, prefix), with β = 2.
 
-- π_ref is SDAR with its adapter off at the sampling temperature 0.6: the probability of the sampled trajectory up to that block start, with its tokens (forced ones included) and its decisions to continue (`nar.reference_prefix`).
-- The answer term comes from the frozen Qwen3-1.7B with three worked examples, as before. It reads the prefix as text in its own tokenizer's encoding (`LikelihoodReward.answer_terms`).
-- The policy is SDAR at temperature 0.6, in sampling and in the loss. At step 0 it equals the prior, so the balance residuals hold only differences in the answer term and the stop terms. The reward temperature stays at 1, and the tempered half of the answers uses temperatures 0.5 to 0.8.
+- π_ref is SDAR with its adapter off at the sampling temperature 0.6: the probability of the sampled trajectory up to that block start, with its tokens (forced ones included) and its decisions to continue (`nar.reference_prefix`). From 4 Dec it also holds the probability of stopping at that block start, where the sample took a stop decision there (`Fix.prior_term`).
+- The answer term comes from the frozen Qwen3-1.7B with three worked examples, as before. It reads the prefix as text in its own tokenizer's encoding (`LikelihoodReward.answer_terms`). From 4 Dec, with `--end-at-answer`, it reads the working, the text before the answer's own statement.
+- The policy is SDAR at temperature 0.6, in sampling and in the loss. At step 0 it equals the prior, so the balance residuals hold only differences in the answer term (`tests/test_nar.py` checks this). The reward temperature stays at 1, and the tempered half of the answers uses temperatures 0.5 to 0.8.
 
 **The comparison.** Two GRPO runs share the sampler and the answers after " Wait".
 - GRPO-answer maximises log p(Y | X, Z) alone (`--prior none`). It gets no prior term: a maximiser of prior times likelihood has no entropy term and collapses onto the prior's most likely text, as GRPO did on arithmetic and as both arms did on Dream.
@@ -159,3 +159,32 @@ log R = log π_ref(prefix) + β log p(Y | X, prefix), with β = 2.
 **Differences from Hu et al.** The prior is the trained model itself, as in the paper. The answer term comes from a second model, because SDAR gives no left-to-right likelihood for Y. The answer term carries the exponent β; the paper tempers the whole reward. The prior is a probability of a trajectory (an order of filling inside each block), with the uniform backward policy of `nar.py`.
 
 **Time and cost.** About 10 hours per run on the L4 (200 seconds per step, an hour for each full evaluation), so about 31 hours for the three with the checks. At $1.127 an hour that is about $35, and at most $42.80 under the 38-hour timer.
+
+## Answers end at their answer statement (from 4 December 2026)
+
+The first launch (commit b5e262b, 3 Dec) reached step 50 of its sub-trajectory balance arm with 4 of 60 wrong starts fixed against 3 of 60 untuned, 40 of 60 correct starts right against 47, and 45 of 120 greedy answers ending in a loop against 4 (`results/2026-12-04-self-anchored-step50.md`). `scripts/sagemaker/queue-nar-fix-end.env` replaces it.
+
+**What was wrong.** The answer term scored Y, the sentence " The answer is G.", after the policy's whole text. The untuned SDAR ends nearly every answer with its own answer statement, and after one the reward model finds a second unlikely whatever the working says. A right answer scored a median −19.2 with its own statement and −10.0 without one. So the reward paid about 18 nats (at β = 2) for leaving the statement out or for writing on after it, more cheaply than it paid for a repair. In Hu et al. (2024) the policy writes the rationale Z and never the answer; Y follows Z.
+
+**The three changes**, all behind `--end-at-answer` in the three arms:
+- An answer ends at its first complete answer statement. At each block start the sampler reads the text so far (`end_fn` in `nar.sample`); once it holds a statement whose number can no longer grow (`scoring.answer_complete`), the answer ends there with no stop decision, the way it ends at the length limit. Training and evaluation use the same rule. Scores and saved texts keep the answer up to its statement (`scoring.through_statement`).
+- The answer term reads the working: the text before the statement (`scoring.working`). Y follows the working, as in the paper. A prefix that ends inside a statement is cut at the statement's start too, so the answer term stays the same from the statement's first word to the end.
+- The prior term includes the untuned policy's probability of stopping, at each stopping point where the sample took a stop decision (`Fix.prior_term`). The target becomes the untuned policy's distribution over whole answers times the answer term, the optimum of the GRPO-KL arm, whose anchor already held the stop decision. A forced end adds no stop term.
+
+The opening phrases of a statement are "answer is" (with "The", "So, the", "Therefore, the final" and the like before it), "\\boxed{", "####" and "answer:", each followed by a number. A phrase followed by words is no statement. Replayed block by block on the saved answers of the untuned model, the end rule leaves the greedy counts unchanged: 3 of 60 fixed, 47 of 60 correct starts right.
+
+**New columns in the step log.** `ended`: answers the rule ended. `stated`: own answers that hold a statement. `answer_ll_right` and `answer_ll_wrong`: the mean answer term of the answers that end right and of those that end wrong. The reward works when the first sits well above the second; the checks show both within the first two steps. In the first launch `answer_ll` rose while the share of right answers fell, the pattern to watch for.
+
+**Guards against another wasted launch.** The first launch cost three hours before its fault showed. Three guards now come before and during the runs; the queue stops, and the machine with it, when one fails (`run_queue` in `scripts/a100_phase1.sh`).
+- The reward probe (`check-probe`, `train_nar.py --reward-probe 12`) runs first, in about 15 minutes. On 12 wrong and 12 correct training starts the untuned policy writes the training mix of answers, and the reward scores each answer at every stopping point (`reward_probe.jsonl`). Gate 1: answers that end right score at least 5 nats above answers that end wrong, and on 3 in 4 of the starts that have both. Gate 2: for 4 in 5 of the answers that end right, no earlier stopping point scores more than 3 nats above the end. A failed gate ends the queue before any training (exit code 3). The reward of 3 Dec fails gate 2, and the Dream reward of 2 Dec, which scored the empty answer highest, fails it too (`tests/test_fix_pair.py`). The probe also reports, without a gate, how often an answer that ends wrong would score better broken off early (`early_better`, `stop_pull`): the sign of a reward that pays for breaking off.
+- A failed 2-step check stops the queue, whatever its error.
+- Tripwires in every full run compare the last 10 steps with the first 5, from step 20 on (`tripwire` in `train_nar.py`): the answer term up by 5 nats while right answers fell by a fifth (the pattern of 3 Dec), own answers that state an answer below half the baseline, or more than half of the answers running to the length limit. A tripped run evaluates, saves its state and exits with code 4. The queue stops with it unless an earlier full run has finished.
+- Each full run also evaluates the 120 greedy answers at step 25 (`--eval-dense-until 25`), so held-out text is there to read an hour and a half into training.
+
+**Launch.** The runs take new names (`RUN_PREFIX=nar-fix-end-`), so `--resume` does not pick up the first launch's saved state.
+
+```
+GH_TOKEN="$(gh auth token --hostname github.com --user amitkov-sudo)" bash scripts/sagemaker/launch.sh next scripts/sagemaker/queue-nar-fix-end.env
+```
+
+**Time and cost.** About 12 hours for the sub-trajectory balance run and 9 for each GRPO run (216 seconds per step measured for sub-trajectory balance, 35 minutes per evaluation, 47 with all 269 problems, 20 for the one at step 25), so about 30 hours with the probe and the checks. At $1.127 an hour that is about $34, and at most $42.80 under the 38-hour timer.

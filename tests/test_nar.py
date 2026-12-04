@@ -340,10 +340,78 @@ def test_reference_prefix_is_the_untuned_policy_whatever_the_adapter_holds(sd):
             if "lora_B" in name:
                 p.add_(0.1)
     assert torch.allclose(nar.reference_prefix(sdp, b, temperature=0.6), ref, atol=1e-5)      # the adapter is ignored
-    prefix, whole = nar.reference_terms(sdp, b, temperature=0.6)
+    prefix, whole, stop = nar.reference_terms(sdp, b, temperature=0.6)
     with model.disable_adapter():
         tok, q, c = nar.replay(sdp, b, with_grad=False, temperature=0.6)
     assert torch.allclose(prefix, ref, atol=1e-5)
     assert torch.allclose(whole, nar.seq_logp(b, tok, q, c).double(), atol=1e-4)              # with the stop decision
+    assert torch.allclose(stop, q.double(), atol=1e-5) and float(stop[~b.stop_eval].abs().max()) == 0.0
     assert not torch.allclose(ref[:, 1:], own(), atol=1e-3)                                   # the policy has moved
     model.unload()
+
+
+def test_end_fn_ends_a_sample_at_a_block_start_with_no_stop_decision(sd):
+    P, B = len(PROMPT), sd.block
+    # min_new keeps every sample going past block 1; end_fn then ends each at the start of block 2 (6 tokens written)
+    b = nar.sample(sd, PROMPT, 5, max_new=24, temperature=1.0, min_new=8, generator=_gen(31),
+                   end_fn=lambda ids: len(ids) >= 6)
+    assert b.ended.all() and not b.terminated.any() and not b.stop_eval.any()
+    assert b.end_block.tolist() == [1] * 5
+    for i in range(5):
+        ans = b.answer_ids(i)
+        assert len(ans) == 6 and sd.mask_id not in ans and not set(ans) & set(sd.eos_ids)
+        assert nar.stop_points(b, i) == [2]                       # the forced end, after its last block
+    tok, q, c = nar.replay(sd, b, with_grad=False, micro_batch=2)
+    tok_s, _, _ = nar.replay_sequential(sd, b)
+    assert torch.allclose(tok.double(), b.rec_tok_lp, atol=1e-4) and torch.allclose(tok.double(), tok_s, atol=1e-4)
+    assert torch.allclose(nar.seq_logp(b, tok, q, c), tok.sum(1), atol=1e-6)      # no stop term at a forced end
+
+
+def test_end_fn_leaves_stopped_samples_alone_and_replays_with_them(sd):
+    b = nar.sample(sd, PROMPT, 8, max_new=24, temperature=1.0, generator=_gen(32), end_fn=lambda ids: len(ids) >= 6)
+    assert bool((b.ended | b.terminated).all()) and not bool((b.ended & b.terminated).any())
+    for i in range(8):
+        if b.ended[i]:
+            assert int(b.end_block[i]) == 1 and len(b.answer_ids(i)) == 6
+            assert nar.stop_points(b, i)[-1] == 2 and not b.stop_eval[i, 2:].any()
+        else:
+            assert int(b.end_block[i]) <= 1 and len(b.answer_ids(i)) <= 2    # it stopped itself before block 2
+    tok, q, c = nar.replay(sd, b, with_grad=False, micro_batch=3)
+    assert torch.allclose(tok.double(), b.rec_tok_lp, atol=1e-4)
+    assert torch.allclose(nar.taken(b, q, c).double(), b.rec_stop_lp, atol=1e-4)
+    plain = nar.sample(sd, PROMPT, 2, max_new=8, generator=_gen(5))
+    both = nar.concat([b, plain])
+    assert both.ended.tolist() == b.ended.tolist() + [False, False]
+
+
+def test_end_fn_waits_for_forced_tokens_and_ends_greedy_decoding_too(sd):
+    b = nar.sample(sd, PROMPT, 1, max_new=24, min_new=24, forced=[{0: 13, 1: 14, 2: 15}], generator=_gen(33),
+                   end_fn=lambda ids: True)
+    # offset 2 sits in block 1, so the sample cannot end at the start of block 1; it ends at the start of block 2
+    assert bool(b.ended[0]) and int(b.end_block[0]) == 1 and b.answer_ids(0)[:3] == [13, 14, 15]
+    g = nar.sample(sd, PROMPT, 1, max_new=24, min_new=24, temperature=0, end_fn=lambda ids: len(ids) >= 6)
+    assert bool(g.ended[0]) and len(g.answer_ids(0)) == 6
+
+
+def test_at_the_untuned_policy_the_balance_residuals_are_the_answer_terms_alone(sd):
+    # reward = the policy's own probability of the answer so far, of stopping there, and beta times an answer term
+    b = nar.sample(sd, PROMPT, 6, max_new=20, temperature=0.6, generator=_gen(34), end_fn=lambda ids: len(ids) >= 14)
+    tok, q, c = nar.replay(sd, b, with_grad=False, temperature=0.6)
+    trans = nar.transitions(b, tok, c).double()
+    prefix = torch.cat([torch.zeros(6, 1, dtype=torch.float64), trans.cumsum(1)], 1)
+    beta, g = 2.0, _gen(35)
+    log_r, ell = [], []
+    for i in range(6):
+        pts, je = nar.stop_points(b, i), int(b.end_block[i])
+        ell.append({j: float(torch.randn((), generator=g)) for j in pts})
+        log_r.append({j: float(prefix[i, j]) + (float(q[i, j]) if j <= je and bool(b.stop_eval[i, j]) else 0.0)
+                      + beta * ell[i][j] for j in pts})
+    log_f, seg, n_states = nar.subtb_inputs(b, tok, q, c, log_r, 1.0)
+    seen = 0
+    for i in range(6):
+        pts = nar.stop_points(b, i)
+        for k in range(n_states[i] - 1):
+            resid = float(log_f[i, k] + seg[i, k] - log_f[i, k + 1])
+            assert abs(resid - beta * (ell[i][pts[k]] - ell[i][pts[k + 1]])) < 1e-3
+            seen += 1
+    assert seen > 0

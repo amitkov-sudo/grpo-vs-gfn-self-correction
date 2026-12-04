@@ -93,6 +93,69 @@ def first_number(text):
     return to_num(m.group(0)) if m else None
 
 
+# An answer statement, where the fix task ends an answer (train_nar.py --end-at-answer): its opening phrase, then the
+# number it states. FINAL reads the number for scoring; these find where the statement begins and whether it is whole.
+STATEMENT = re.compile(r"(?:\b(?:so|therefore|thus|hence),?\s+)?(?:\bthe\s+)?(?:\bfinal\s+)?(?:\banswer\s+)*"
+                       r"\banswer\s+is\b|\\boxed\{|####|\banswer:", re.I)
+_LEAD = r"(?:\\boxed\{|[\s:$\\*])*"          # between the opening phrase and the number: ": $", "$\boxed{", "**"
+_STATED = re.compile(_LEAD + r"(-?\d[\d,]*(?:\.\d+)?)")
+_PENDING = re.compile(_LEAD + r"(?:\\b?o?x?e?d?)?-?\Z")        # the text ends before the number, "\boxed" half-written or not
+# A text that ends inside a statement's opening phrase: "The", "So, the", "The answer" as the first words of a sentence.
+_OPENING = re.compile(r"(?:(?<=[.!?:;\n])\s*|\A\s*)(?:(?:so|therefore|thus|hence)\b,?\s*)?"
+                      r"(?:the\b\s*)?(?:final\b\s*)?(?:answer\b\s*)*\Z", re.I)
+_CLOSE = re.compile(r"[}$)*]*\.?")
+
+
+def statement(text):
+    """The first answer statement in a text as (start, number_end): where its opening phrase begins and where its
+    number ends. number_end is None while the text ends inside the statement, before the number. None when the text
+    holds no statement. An opening phrase followed by words ("the answer is the sum of ...") is not a statement."""
+    for m in STATEMENT.finditer(text):
+        n = _STATED.match(text, m.end())
+        if n:
+            return m.start(), n.end(1)
+        if _PENDING.match(text, m.end()):
+            return m.start(), None
+    return None
+
+
+def working(text):
+    """The text before its first answer statement, or all of it when it holds none. The likelihood reward reads the
+    working: Y, the answer sentence, follows it, as in Hu et al. (2024). A text that ends inside a statement's opening
+    phrase ("... = 18. The") is cut before that phrase too."""
+    st = statement(text)
+    if st is not None:
+        return text[:st[0]].rstrip()
+    # A prefix that ends inside the opening phrase reads like the working before it, so the answer term does not dip
+    # at a block start that falls between "The" and "answer is".
+    m = _OPENING.search(text)
+    return text[:m.start()].rstrip() if m and m.group().strip() else text
+
+
+def through_statement(text):
+    """The text up to the end of its first answer statement, with the statement's closing marks; all of it when it
+    holds no statement with a number. --end-at-answer scores an answer on this: the sampler ends the answer at the
+    next block start, so up to a block of text can follow the statement."""
+    st = statement(text)
+    if st is None or st[1] is None:
+        return text
+    return text[:_CLOSE.match(text, st[1]).end()]
+
+
+def answer_complete(text):
+    """True when the text holds an answer statement whose number can no longer grow: a character that cannot continue
+    the number follows it. "The answer is 18." at the end of the text is not complete yet (18.5 could follow)."""
+    st = statement(text)
+    if st is None or st[1] is None:
+        return False
+    rest = text[st[1]:st[1] + 2]
+    if not rest:
+        return False
+    if rest[0] in ".,":
+        return len(rest) == 2 and not rest[1].isdigit()
+    return not rest[0].isdigit()
+
+
 def wilson(k, n, z=1.96):
     """95% Wilson interval for k successes out of n."""
     if n == 0:

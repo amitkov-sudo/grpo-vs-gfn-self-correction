@@ -91,3 +91,92 @@ def test_first_number(text, want):
 ])
 def test_opens_with_doubt_broad_reads_through_markdown_and_check_phrases(text, want):
     assert S.opens_with_doubt_broad(text) == want
+
+
+@pytest.mark.parametrize("text,want", [
+    (" 9 * 2 = 18. The answer is 18.", " 9 * 2 = 18."),
+    (" 9 * 2 = 18. Therefore, the answer is $\\boxed{18}$.", " 9 * 2 = 18."),
+    (" 9 * 2 = 18.\n#### 18", " 9 * 2 = 18."),
+    (" 9 * 2 = 18. The answer is", " 9 * 2 = 18."),                       # the text ends inside the statement
+    (" 9 * 2 = 18. The answer is $\\boxed{", " 9 * 2 = 18."),
+    (" the answer is the sum, 12 + 6 = 18.", " the answer is the sum, 12 + 6 = 18."),   # a phrase, then words
+    (" It is also the answer is 18.", " It is also"),                      # "so" inside a word opens nothing
+    (" 9 * 2 = 18. So she makes 18.", " 9 * 2 = 18. So she makes 18."),
+    (" The answer is 18. The answer is 20.", ""),                           # the first statement counts
+])
+def test_working_is_the_text_before_the_first_answer_statement(text, want):
+    assert S.working(text) == want
+
+
+@pytest.mark.parametrize("text,want", [
+    (" The answer is 18.", False),             # 18.5 could follow
+    (" The answer is 18. ", True),
+    (" The answer is 18", False),
+    (" The answer is 18 dollars", True),
+    (" The answer is $\\boxed{18}$", True),
+    (" The answer is $\\boxed{18", False),
+    (" The answer is", False),
+    (" The answer is 3,", False),              # 3,000 could follow
+    (" The answer is 3,000.\n", True),
+    (" The answer is 18.5", False),
+    (" The answer is 18.5.", False),
+    (" The answer is 18.5.\n", True),
+    (" the answer is the sum", False),
+    (" 9 * 2 = 18.", False),
+])
+def test_answer_complete_waits_until_the_number_cannot_grow(text, want):
+    assert S.answer_complete(text) is want
+
+
+@pytest.mark.parametrize("text,want,num", [
+    (" 9 * 2 = 18. The answer is $\\boxed{18}$. \n\nHowever, 2", " 9 * 2 = 18. The answer is $\\boxed{18}$.", 18.0),
+    (" 9 * 2 = 18. The answer is: $18$<tool_call> 7", " 9 * 2 = 18. The answer is: $18$", 18.0),
+    (" 9 * 2 = 18. The answer answer is: -23\n\nThe answer", " 9 * 2 = 18. The answer answer is: -23", -23.0),
+    (" 9 * 2 = 18. The answer is $\\ $14$\n 3", " 9 * 2 = 18. The answer is $\\ $14$", 14.0),
+    (" 9 * 2 = 18. So she makes 18. 4", " 9 * 2 = 18. So she makes 18. 4", 4.0),     # no statement: nothing is cut
+    (" 9 * 2 = 18. The answer is", " 9 * 2 = 18. The answer is", 18.0),
+])
+def test_through_statement_drops_what_follows_the_first_answer_statement(text, want, num):
+    assert S.through_statement(text) == want
+    assert S.predicted_answer(S.through_statement(text)) == num       # the scorer reads the statement's number
+
+
+@pytest.mark.parametrize("text,want", [
+    (" 9 * 2 = 18. The", " 9 * 2 = 18."),
+    (" 9 * 2 = 18. The answer", " 9 * 2 = 18."),
+    (" 9 * 2 = 18. So, the", " 9 * 2 = 18."),
+    (" 9 * 2 = 18. Therefore,", " 9 * 2 = 18."),
+    (" 9 * 2 = 18.\nThe final answer", " 9 * 2 = 18."),
+    (" 9 * 2 = 18. So answer", " 9 * 2 = 18."),
+    (" 9 * 2 = 18. The answer is $\\box", " 9 * 2 = 18."),
+    (" 9 * 2 = 18. The answer is $\\boxed{1", " 9 * 2 = 18."),
+    (" She sells the", " She sells the"),                       # "the" inside a sentence opens nothing
+    (" 9 * 2 = 18. The eggs", " 9 * 2 = 18. The eggs"),
+    (" 9 * 2 = 18. ", " 9 * 2 = 18. "),                         # nothing after the sentence end: nothing is cut
+    (" The", ""),
+])
+def test_a_text_that_ends_inside_a_statement_reads_like_the_working_before_it(text, want):
+    assert S.working(text) == want
+
+
+def test_the_working_is_the_same_at_every_cut_through_a_statement():
+    for body in (" The answer is $\\boxed{18}$.", " So, the answer is 18.", " Therefore, the final answer is: $18$",
+                 "\nThe answer is 1,800.\n"):
+        text = " 9 * 2 = 18." + body
+        for k in range(len(" 9 * 2 = 18.") + 1, len(text) + 1):
+            if text[:k].endswith((" ", "\n")) and not S.statement(text[:k]):
+                continue                                        # a trailing space after the working is no cut
+            if k < len(text) and text[k - 1].isalpha() and text[k].isalpha():
+                continue                                        # a token never ends inside these words
+            assert S.working(text[:k]) == " 9 * 2 = 18.", text[:k]
+
+
+def test_a_doubled_opening_word_stays_out_of_the_working():
+    assert S.working(" 9 * 2 = 18. The answer answer is: -23") == " 9 * 2 = 18."
+
+
+def test_the_statement_s_number_is_the_one_final_reads():
+    text = " 9 * 2 = 18. The answer is $\\boxed{18}$. \n\nHowever"
+    start, end = S.statement(text)
+    assert text[start:].startswith("The answer is") and text[:end].endswith("18")
+    assert S.predicted_answer(text) == 18.0

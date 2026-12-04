@@ -39,7 +39,10 @@
 #   nar-fix-self      the self-anchored SDAR pair (docs/fix-nar.md): sub-trajectory balance with the frozen untuned
 #                     SDAR as prior and FIX_BETA (default 2) on the answer term, against GRPO on the answer term
 #                     alone and GRPO with a KL penalty of 1 / FIX_BETA toward the untuned SDAR; temperature 0.6, half
-#                     of each group after " Wait", 150 steps, run 0, three 2-step checks first.
+#                     of each group after " Wait", 150 steps, run 0, three 2-step checks first. An answer ends at
+#                     its first answer statement, and the answer term reads the working before it (--end-at-answer).
+#                     The reward probe runs first (PROBE_N starts of each kind, default 12); a failed probe or check,
+#                     or a tripwire in the first full run, stops the queue.
 #   rescore           scores the second SDAR repair test's saved answers again under variants of the reward and
 #                     applies the same gate to each (eval/rescore_repair.py). No sampling, no training.
 #   nar-arith         the full arithmetic run of docs/arith-nar.md: the GFlowNet (N1), GRPO on the same reward (N2) and
@@ -180,13 +183,16 @@ case "$QUEUE_SET" in
         TRAINER=train/train_nar.py; NAR=1
         REWARD_SHOTS=${REWARD_SHOTS:-3}
         SUBTB_MAX_HOURS=${SUBTB_MAX_HOURS:-13}; GRPO_MAX_HOURS=${GRPO_MAX_HOURS:-13}
-        SHARED="--task fix --lora-rank 64 --lora-alpha 64 --lora-dropout 0.1 --weight-decay 0.01 --warmup 20 --grad-clip 1.0 --wrong-kind misread-first --exclude-reward-demos --eval-all-sc --tokens-per-step ${TPS:-2} --grad-checkpointing --save-checkpoints --resume --reward-shots $REWARD_SHOTS --nudge 0.5 --sample-temp 0.6 --eval-temp 0.6 --order random --min-new 0"
+        SHARED="--task fix --lora-rank 64 --lora-alpha 64 --lora-dropout 0.1 --weight-decay 0.01 --warmup 20 --grad-clip 1.0 --wrong-kind misread-first --exclude-reward-demos --eval-all-sc --tokens-per-step ${TPS:-2} --grad-checkpointing --save-checkpoints --resume --reward-shots $REWARD_SHOTS --nudge 0.5 --sample-temp 0.6 --eval-temp 0.6 --order random --min-new 0 --end-at-answer --tripwire-mismatch 5 --tripwire-stated 0.5 --tripwire-limit 0.5 --eval-dense-until 25 --eval-dense-every 25"
         SUBTB="$SHARED --method subtb --prior self --likelihood-beta ${FIX_BETA:-2} --reward-temp-start 1.0 --reward-temp-end 1.0 --pf-temp-low 0.5 --pf-temp-high 0.8 --subtb-max-states 12"
         # The GRPO runs skip the step-0 evaluation: SubTB-self holds it (same untuned model, same test and seeds).
         GRPO="$SHARED --method grpo --grpo-reward likelihood --prior none --no-eval0"
         GRPO_KL="$GRPO --anchor --likelihood-beta ${FIX_BETA:-2}"
         TINY="--steps 2 --eval-every 0 --eval-n 2 --eval-samples 2 --eval-all-sc-n 2 --max-hours 0"
-        QUEUE=("check-SubTB:$SUBTB $TINY" "check-GRPO:$GRPO $TINY" "check-GRPO-KL:$GRPO_KL $TINY"
+        # check-probe goes first: the reward has to favour finished right answers on the untuned policy's own
+        # answers before any training starts (train_nar.py --reward-probe). A failed probe stops the queue.
+        QUEUE=("check-probe:$SUBTB --reward-probe ${PROBE_N:-12} --max-hours 0"
+               "check-SubTB:$SUBTB $TINY" "check-GRPO:$GRPO $TINY" "check-GRPO-KL:$GRPO_KL $TINY"
                "SubTB-self:$SUBTB --max-hours $SUBTB_MAX_HOURS" "GRPO-answer:$GRPO --max-hours $GRPO_MAX_HOURS"
                "GRPO-KL:$GRPO_KL --max-hours $GRPO_MAX_HOURS")
         EXTRA=(--location-n 0)
@@ -347,6 +353,7 @@ pack() {
 }
 
 run_queue() {
+    full_done=0
     echo "$(date '+%F %T') queue: $(names | tr '\n' ' ')"
     for seed in $SEEDS; do
         for entry in "${QUEUE[@]}"; do
@@ -357,8 +364,23 @@ run_queue() {
             echo "$(date '+%F %T') start $name"
             if "$RUN_PY" "$TRAINER" "${COMMON[@]}" "${flags[@]}" --seed "$seed" --run "$name"; then
                 echo "$(date '+%F %T') finished $name"
+                case "$cond" in check-*) ;; *) full_done=$((full_done + 1)) ;; esac
             else
-                echo "$(date '+%F %T') FAILED $name; the queue moves on"
+                rc=$?
+                # The queue stops, and with it the machine's billing (scripts/sagemaker/job.sh), when a check fails
+                # for any reason, when the reward probe fails (exit code 3: nothing should train on this reward), or
+                # when a tripwire stops a run (exit code 4) before any full run has finished: the fault is then
+                # likely shared by the runs still to come.
+                stop_all=""
+                case "$cond" in check-*) stop_all=1 ;; esac
+                if [ "$rc" -eq 3 ]; then stop_all=1; fi
+                if [ "$rc" -eq 4 ] && [ "$full_done" -eq 0 ]; then stop_all=1; fi
+                if [ -n "$stop_all" ]; then
+                    echo "$(date '+%F %T') STOPPED $name (exit code $rc): a check failed, the reward probe failed or a tripwire tripped; the queue stops here. See outputs/$name/log.jsonl"
+                    pack || true
+                    return 0
+                fi
+                echo "$(date '+%F %T') FAILED $name (exit code $rc); the queue moves on"
             fi
             pack || echo "$(date '+%F %T') packing a bundle failed; the queue moves on"
         done
@@ -387,11 +409,13 @@ case "${1:-}" in
         setup
         echo "CPU checks: offline tests and the smoke run"
         if [ -n "$NAR" ]; then
-            "$RUN_PY" -m pytest -q tests/test_nar.py tests/test_arith.py tests/test_mdm.py
+            "$RUN_PY" -m pytest -q tests/test_nar.py tests/test_arith.py tests/test_mdm.py tests/test_scoring.py \
+                tests/test_fix_pair.py
             case "$QUEUE_SET" in
                 rescore) smoke=(eval/rescore_repair.py --smoke --run smoke-rescore) ;;
                 nar-fix-self) smoke=(train/train_nar.py --smoke --task fix --method subtb --prior self --likelihood-beta 2
-                                     --reward-temp-start 1 --reward-temp-end 1 --nudge 0.5 --sample-temp 0.6) ;;
+                                     --reward-temp-start 1 --reward-temp-end 1 --nudge 0.5 --sample-temp 0.6
+                                     --end-at-answer) ;;
                 mdm-pair|mdm-check) smoke=(train/train_mdm.py --smoke --method tb --nudge 0.5 --run smoke-mdm-train) ;;
                 mdm-*) smoke=(eval/repair_test_mdm.py --smoke --run smoke-mdm) ;;
                 nar-fix*) smoke=(train/train_nar.py --smoke --task fix) ;;
