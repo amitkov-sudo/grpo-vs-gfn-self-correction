@@ -89,3 +89,24 @@ def test_cached_likelihood_reward_matches_a_plain_forward_pass():
             start = len(base) - 1
             want = float(nic[start:start + p].sum() + full[start + p:].sum())
             assert abs(val - want) < 1e-4
+
+
+def test_prior_weight_scales_only_the_working_term():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+    tok = arith.CharTokenizer()
+    torch.manual_seed(0)
+    rm = Qwen3ForCausalLM(Qwen3Config(vocab_size=48, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+                                      num_attention_heads=4, num_key_value_heads=2, head_dim=8)).eval()
+    rw = arith.LikelihoodReward(rm, tok, "", None, (46, 45), micro_batch=2)
+    q, sol = "Question: 4 - 1 + 2 = ? Answer:", ". The answer is 5."
+    answers = [arith.encode(tok, "4 - 1 = 3, 3 + 2 = 5"), arith.encode(tok, "5")]
+    lens = [[0, 4, len(answers[0])], [0, 1]]
+    full = rw.log_rewards(q, sol, answers, lens)
+    y_only = rw.log_rewards(q, sol, answers, lens, prior_weight=0.0)
+    tenth = rw.log_rewards(q, sol, answers, lens, prior_weight=0.1)
+    for f_, y_, t_ in zip(full, y_only, tenth):
+        for a_, b_, c_ in zip(f_, y_, t_):
+            assert abs(c_ - (b_ + 0.1 * (a_ - b_))) < 1e-4
+    assert full[0][0] == pytest.approx(y_only[0][0])        # no working yet: nothing to weight

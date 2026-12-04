@@ -68,6 +68,9 @@ def parse_args(argv=None):
                    help="fix: temperature of the answers both methods draw (GRPO's own, SubTB's untempered half, the "
                         "nudged ones and the repair test's); SubTB's tempered half keeps --pf-temp-low/high. GRPO "
                         "replays at it, since it trains the sampler it draws from; SubTB replays at 1")
+    p.add_argument("--prior-weight", type=float, default=1.0,
+                   help="fix: weight w on log p(Z | X) in the likelihood reward, log R = w log p(Z | X) + "
+                        "log p(Y | X, Z); 1 is the reward of Hu et al. (docs/fix-nar.md)")
     p.add_argument("--order", choices=["random", "confidence"], default="random",
                    help="fix: how a step picks positions inside a block (selfcorrect/nar.py, sample)")
     p.add_argument("--wrong-kind", choices=["random", "misread-first"], default="misread-first")
@@ -124,8 +127,10 @@ def parse_args(argv=None):
         p.error("--grpo-reward likelihood is for --task fix --method grpo; arithmetic GRPO already uses the likelihood")
     if a.repair_test and a.task != "fix":
         p.error("--repair-test needs --task fix")
-    if (a.sample_temp != 1.0 or a.order != "random") and a.task != "fix":
-        p.error("--sample-temp and --order are for --task fix")
+    if (a.sample_temp != 1.0 or a.order != "random" or a.prior_weight != 1.0) and a.task != "fix":
+        p.error("--sample-temp, --order and --prior-weight are for --task fix")
+    if not 0.0 <= a.prior_weight <= 1.0:
+        p.error("--prior-weight must lie in [0, 1]")
     if a.order == "confidence" and a.method == "subtb" and a.nudge and not a.repair_test:
         p.error("--order confidence with SubTB needs --nudge 0: a nudged answer's forced-first path is not the "
                 "policy's own under the confidence order, so its P_F would not be exact")
@@ -369,7 +374,7 @@ class Fix:
         base = T.reward_prompt(self.rtok, self.ta, item)
         y = T.encode(self.rtok, self.a.answer_template.format(T.fmt_number(item["gold"])))
         lens = [[min(nar.prefix_len(batch, j), len(ans)) for j in pts] for ans, pts in zip(answers, points)]
-        return self.reward.log_rewards_ids(base, y, answers, lens)
+        return self.reward.log_rewards_ids(base, y, answers, lens, self.a.prior_weight)
 
     def text(self, ids):
         # The sampler never writes an id past the tokenizer (nar.real_vocab); the check here keeps one such id from

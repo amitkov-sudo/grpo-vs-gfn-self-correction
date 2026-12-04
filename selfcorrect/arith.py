@@ -179,14 +179,15 @@ class LikelihoodReward:
                 res.append(torch.cat([nice[:k], full[k:]]).double().cpu())
         return res
 
-    def log_rewards(self, query, sol, answers, prefix_lens):
+    def log_rewards(self, query, sol, answers, prefix_lens, prior_weight=1.0):
         """answers: list of token lists (the working); prefix_lens[i]: lengths at which to score answer i.
         Returns, per answer, a list of untempered log R values, one per prefix length."""
         return self.log_rewards_ids(self.prompt_ids + encode(self.tok, query + " "), encode(self.tok, sol), answers,
-                                    prefix_lens)
+                                    prefix_lens, prior_weight)
 
-    def log_rewards_ids(self, base, y, answers, prefix_lens):
-        """log_rewards with the prompt X and the answer sentence Y given as token ids."""
+    def log_rewards_ids(self, base, y, answers, prefix_lens, prior_weight=1.0):
+        """log_rewards with the prompt X and the answer sentence Y given as token ids. prior_weight w gives
+        log R = w log p(Z | X) + log p(Y | X, Z); w = 1 is the reward of Hu et al."""
         z_terms = self._score(base, answers, [len(a) for a in answers])
         conts, owners = [], []
         for i, (a, ps) in enumerate(zip(answers, prefix_lens)):
@@ -196,7 +197,7 @@ class LikelihoodReward:
         y_terms = self._score(base, conts, [p for _, p in owners])
         out = [[] for _ in answers]
         for (i, p), yt in zip(owners, y_terms):
-            out[i].append(float(z_terms[i][:p].sum()) + float(yt[p:].sum()))
+            out[i].append(prior_weight * float(z_terms[i][:p].sum()) + float(yt[p:].sum()))
         return out
 
 

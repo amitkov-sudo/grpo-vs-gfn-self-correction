@@ -33,7 +33,8 @@
 #                     (default 60), which reports whether the reward picks repairs and then stops.
 #   nar-fix-repair    the second SDAR repair test (docs/fix-nar.md): temperature 0.6, random and then confident-first
 #                     positions inside each block, 60 distinct wrong and 60 distinct clean starts. No training.
-#                     FIX_SAMPLE_TEMP, FIX_ORDER, FIX_NUDGE and FIX_MIN_NEW (no stop before this many new tokens)
+#                     FIX_SAMPLE_TEMP, FIX_ORDER, FIX_NUDGE, FIX_MIN_NEW (no stop before this many new tokens) and
+#                     FIX_PRIOR_WEIGHT (weight on log p(Z | X) in the reward)
 #                     set the same choices for the nar-fix-pair runs.
 #   rescore           scores the second SDAR repair test's saved answers again under variants of the reward and
 #                     applies the same gate to each (eval/rescore_repair.py). No sampling, no training.
@@ -139,7 +140,7 @@ case "$QUEUE_SET" in
         TRAINER=train/train_nar.py; NAR=1
         REWARD_SHOTS=${REWARD_SHOTS:-3}
         SUBTB_MAX_HOURS=${SUBTB_MAX_HOURS:-14}; GRPO_MAX_HOURS=${GRPO_MAX_HOURS:-12}
-        SHARED="--task fix --lora-rank 64 --lora-alpha 64 --lora-dropout 0.1 --weight-decay 0.01 --warmup 20 --grad-clip 1.0 --wrong-kind misread-first --exclude-reward-demos --eval-all-sc --tokens-per-step ${TPS:-2} --grad-checkpointing --save-checkpoints --resume --reward-shots $REWARD_SHOTS --nudge ${FIX_NUDGE:-0.5} --sample-temp ${FIX_SAMPLE_TEMP:-1.0} --order ${FIX_ORDER:-random} --eval-temp ${FIX_SAMPLE_TEMP:-1.0} --min-new ${FIX_MIN_NEW:-0}"
+        SHARED="--task fix --lora-rank 64 --lora-alpha 64 --lora-dropout 0.1 --weight-decay 0.01 --warmup 20 --grad-clip 1.0 --wrong-kind misread-first --exclude-reward-demos --eval-all-sc --tokens-per-step ${TPS:-2} --grad-checkpointing --save-checkpoints --resume --reward-shots $REWARD_SHOTS --nudge ${FIX_NUDGE:-0.5} --sample-temp ${FIX_SAMPLE_TEMP:-1.0} --order ${FIX_ORDER:-random} --eval-temp ${FIX_SAMPLE_TEMP:-1.0} --min-new ${FIX_MIN_NEW:-0} --prior-weight ${FIX_PRIOR_WEIGHT:-1.0}"
         SUBTB="$SHARED --method subtb --reward-temp-start 1.1 --reward-temp-end 1.0 --reward-temp-horizon 150 --pf-temp-low 0.5 --pf-temp-high 1.2 --subtb-max-states 12 --max-hours $SUBTB_MAX_HOURS"
         QUEUE=()
         if [ -n "${REPAIR_TEST:-}" ]; then
@@ -163,7 +164,7 @@ case "$QUEUE_SET" in
         # and with confident-first positions inside each block, on 60 distinct wrong and 60 distinct clean starts.
         TRAINER=train/train_nar.py; NAR=1
         REWARD_SHOTS=${REWARD_SHOTS:-3}
-        SHARED="--task fix --wrong-kind misread-first --exclude-reward-demos --tokens-per-step ${TPS:-2} --reward-shots $REWARD_SHOTS --nudge 0.5 --method grpo --grpo-reward likelihood --repair-test ${REPAIR_K:-8} --repair-test-n ${REPAIR_N:-60} --sample-temp 0.6 --min-new ${FIX_MIN_NEW:-0}"
+        SHARED="--task fix --wrong-kind misread-first --exclude-reward-demos --tokens-per-step ${TPS:-2} --reward-shots $REWARD_SHOTS --nudge 0.5 --method grpo --grpo-reward likelihood --repair-test ${REPAIR_K:-8} --repair-test-n ${REPAIR_N:-60} --sample-temp 0.6 --min-new ${FIX_MIN_NEW:-0} --prior-weight ${FIX_PRIOR_WEIGHT:-1.0}"
         QUEUE=("repair-rand-t06:$SHARED --order random" "repair-conf-t06:$SHARED --order confidence")
         EXTRA=()
         SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-300}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
