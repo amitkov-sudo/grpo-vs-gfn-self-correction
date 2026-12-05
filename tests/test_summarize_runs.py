@@ -49,6 +49,17 @@ def test_tables_and_time_left(tmp_path, capsys):
     assert "about 2 h 35 min" in text
 
 
+def test_an_entry_that_trains_nothing_counts_as_finished_by_its_adapter_mark(tmp_path, capsys):
+    out = str(tmp_path)
+    evals = [fix_eval(s, 4 + s // 20, 1) for s in (0, 20, 40, 60)]
+    make_run(out, "phase1-T5-s0", "T5", 60, evals, done=True)
+    os.makedirs(os.path.join(out, "phase1-probe-cuts-s0", "adapter"))       # an @script entry: no config.json
+    S.main(["--out", out, "--prefix", "phase1-", "--steps", "60", "--eval-every", "20",
+            "--expect", "phase1-T5-s0", "phase1-probe-cuts-s0"])
+    text = capsys.readouterr().out
+    assert "Queue: 2 of 2 runs finished." in text and "about 0 h 0 min" in text
+
+
 def test_a_rerun_with_a_timestamp_counts_as_the_queue_entry(tmp_path):
     out = str(tmp_path)
     make_run(out, "phase1-T5-s0", "T5", 10, [fix_eval(0, 4, 1)], done=False)
@@ -135,3 +146,12 @@ def test_arithmetic_runs_get_their_own_table_and_ended_runs_say_why(tmp_path, ca
     assert "| nar-arith-ablate-GRPO-KL-s0 |  | 2/300 |  |  | 60 s | collapsed at step 71 (zero gradient) |" in text
     assert "tripwire at step 3: the loss of step 3 is not a finite number" in text
     assert "No evaluations yet." in text       # the fix-task tables stay empty for arithmetic runs
+
+
+def test_checks_probes_and_saved_adapter_evaluations_count_less_than_runs(tmp_path):
+    out = str(tmp_path)
+    make_run(out, "phase1-T5-s0", "T5", 60, [fix_eval(s, 4, 1) for s in (0, 20, 40, 60)], done=True)
+    runs = S.find_runs(out, "phase1-")
+    left = S.time_left(runs, ["phase1-check-T4-s0", "phase1-probe-cuts-s0", "phase1-eval-T4-s0"], 60, 20, out,
+                       "phase1-")
+    assert left == 3 * 100.0 + 10 * 50.0          # a check is 3 steps, a probe nothing, an eval entry 10 evaluations

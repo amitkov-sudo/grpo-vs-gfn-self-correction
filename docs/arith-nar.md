@@ -56,12 +56,27 @@ This study asks whether that advantage holds against GRPO when a regular languag
    control included. A replayed answer from the buffer covered the second block, never the first. The paper's loss
    covers every prefix from the empty one on. `--flow-states all` restores that coverage at block starts and
    `--flow-states decisions`, the default, keeps the loss of those runs (`docs/arith-poison.md`, "The loss did not
-   reach an answer's first tokens"). No run with `--flow-states all` exists yet.
+   reach an answer's first tokens").
+
+   **Correction, 5 December 2026.** The paper's code gives every prefix shorter than the minimum length a log reward
+   of -99 (`score_fast`, `min_len: 5` in `configs/experiment/arithmetic_varying.yaml`). `--flow-states all` gave those
+   prefixes their real reward, which counts a text the sampler cannot finish as a finished answer. Its first run (the
+   poisoned-policy study, 4 to 5 December) lost the right answer in the two cells whose right first block ends with
+   the point; the account, that those cuts score below their rivals as finished answers, waits for the reward probe
+   (`docs/arith-poison.md`, "Why the GFlowNet fell behind"). `--flow-states paper` applies the -99 and
+   `--flow-states legal` holds flows only where the sampler may stop, plus the empty answer with the group's
+   estimate of log Z. Both target R^(1/T) over the answers the sampler can finish. Use `legal`.
 5. **Answers end on block boundaries.** A continuing block cannot hold an end token. Worked problems placed in the
    replay buffer are padded with spaces to the next boundary.
 6. **Test overlap.** The released test files share 15 and 6 problems with the worked problems, and 85 and 50 with the
    answer-only problems, at 3 and 4 numbers. Those problems are dropped from the tests.
 7. **Precision.** A T4 has no bf16, so both models run in fp16, and the LoRA weights stay in fp32 with loss scaling.
+
+   **Correction, 5 December 2026.** The Kaggle runs passed `--dtype auto`, and `sdar.load_sdar` picks bfloat16 when
+   `torch.cuda.is_bf16_supported()` answers yes, which PyTorch does on the T4 by emulating it. Those runs ran in
+   bfloat16 without loss scaling (inferred: no Kaggle step logged a gradient that was not finite). The AWS queues
+   pass `--dtype float16`, and the gradient scaler skipped 1 to 7 updates per run. Both arms of a test share their
+   precision. Store the resolved dtype in `config.json` before comparing runs across machines.
 8. **Reading the answer.** SDAR stops only at the end of a block of 4 tokens, and not before the 5-token minimum, so
    a short answer has to fill the span up to its first stopping point: 5 tokens on 3-number problems, 6 on 4 and 7
    on 5. `arith.parse_answer` applies the official `extract_answer` with three changes.
@@ -117,11 +132,13 @@ the part that matters. The repository owner put the poisoned-policy study first 
 | `SubTB-onetemp` | `--method subtb --pf-temp-low 1 --pf-temp-high 1` | the control with every sampled answer at temperature 1 |
 
 Step 2 is the two GRPO arms: they separate the GFlowNet's loss from its exploration. Step 3 is the two
-sub-trajectory balance arms: they show which part of the recipe prevents the collapse.
+sub-trajectory balance arms: they show which part of the recipe prevents the collapse. Both sub-trajectory balance
+arms use the default loss, which gives an answer's first block no gradient (difference 4); add
+`--flow-states legal` to them before a launch.
 
 **Shared settings**, those of the Kaggle control: SDAR-1.7B-Chat, the frozen Qwen3-1.7B-Base as reward, 8 problems
 with 16 samples per step, 300 steps, `--min-new 5`, `--seed-rationales 0`, fp16 with loss scaling
-(`--dtype float16`, as on a T4), gradient checkpointing with 4 samples per forward pass, run 0. Evaluations use 50
+(`--dtype float16`; the Kaggle control ran bfloat16, difference 7), gradient checkpointing with 4 samples per forward pass, run 0. Evaluations use 50
 problems per operand count at step 25, every 50 steps, at step 264 (the control's last step) and at the end.
 `GRPO-KL` holds the step-0 evaluation for all four arms.
 

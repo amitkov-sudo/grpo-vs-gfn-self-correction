@@ -217,8 +217,16 @@ def match(runs, name):
     return (done or hits or [None])[-1]
 
 
-def time_left(runs, expect, steps, eval_every):
-    """Seconds left for the expected runs, from the mean step and evaluation times so far, or None."""
+def entry_done(out_dir, name):
+    """A queue entry that trains nothing (a check or probe run as @script) writes no config.json; its adapter/
+    folder marks it finished."""
+    return bool(out_dir) and os.path.isdir(os.path.join(out_dir, name, "adapter"))
+
+
+def time_left(runs, expect, steps, eval_every, out_dir=None, prefix=""):
+    """Seconds left for the expected runs, from the mean step and evaluation times so far, or None. Entries that
+    train nothing or briefly count less than a run: a check is 3 steps, a probe nothing, and an evaluation of a saved
+    adapter (eval-<arm>) 10 evaluations, since it scores the whole test of about 1,330 problems against a run's 150."""
     t_step = mean([s["t_step"] for r in runs for s in r["steps"]])
     t_eval = mean([e["t_eval"] for r in runs for e in r["evals"] if "t_eval" in e and not e.get("light")])
     if t_step is None:
@@ -227,7 +235,16 @@ def time_left(runs, expect, steps, eval_every):
     total = 0.0
     for name in expect:
         r = match(runs, name)
-        if r is not None and r["done"]:
+        if (r is not None and r["done"]) or (r is None and entry_done(out_dir, name)):
+            continue
+        cond = name[len(prefix):] if prefix and name.startswith(prefix) else name
+        if cond.startswith("probe-"):
+            continue
+        if cond.startswith("check-"):
+            total += 3 * t_step
+            continue
+        if cond.startswith("eval-"):
+            total += 10 * (t_eval or 0.0)
             continue
         done_steps = len(r["steps"]) if r else 0
         done_evals = len([e for e in r["evals"] if not e.get("light")]) if r else 0   # light ones are extra
@@ -263,8 +280,8 @@ def main(argv=None):
     lines += ["## Every evaluation", ""] + eval_table(runs, final_only=False)
     lines += ["", "## Progress", ""] + progress_table(runs)
     if a.expect:
-        left = time_left(runs, a.expect, a.steps, a.eval_every)
-        done = sum(1 for n in a.expect if (match(runs, n) or {}).get("done"))
+        left = time_left(runs, a.expect, a.steps, a.eval_every, a.out, a.prefix)
+        done = sum(1 for n in a.expect if (match(runs, n) or {}).get("done") or entry_done(a.out, n))
         lines += ["", f"Queue: {done} of {len(a.expect)} runs finished."]
         if left is None:
             lines.append("Time left: unknown until the first training steps finish.")

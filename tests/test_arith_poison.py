@@ -2,6 +2,7 @@
 the counts of poisoned answers, and sub-trajectory balance with a flow state at every block start."""
 import importlib.util
 import json
+import math
 import os
 import random
 
@@ -106,10 +107,15 @@ def test_arguments_of_the_poisoned_policy_study():
                       "--poison-offset", "10"])
     assert a.flow_states == "all" and a.init_adapter == "x/adapter"
     assert N.parse_args(["--task", "arith"]).flow_states == "decisions"            # the earlier runs' loss stays the default
+    for mode in ("paper", "legal"):
+        assert N.parse_args(["--task", "arith", "--method", "subtb", "--flow-states", mode,
+                             "--min-new", "5"]).flow_states == mode
     for bad in (["--task", "arith", "--method", "sft"],                              # no poison to teach
                 ["--task", "fix", "--method", "sft", "--poison-offset", "10"],
                 ["--task", "arith", "--method", "grpo", "--poison-gate", "0.8"],
                 ["--task", "arith", "--method", "grpo", "--flow-states", "all"],     # GRPO has no flows
+                ["--task", "arith", "--method", "grpo", "--flow-states", "legal"],
+                ["--task", "fix", "--method", "subtb", "--flow-states", "paper"],
                 ["--task", "fix", "--method", "subtb", "--flow-states", "all"],
                 ["--task", "arith", "--method", "sft", "--poison-offset", "10", "--collapse-steps", "20"]):
         with pytest.raises(SystemExit):
@@ -177,6 +183,8 @@ def test_the_poisoning_run_logs_its_loss_the_taught_test_and_saves_an_adapter(po
 def test_a_repair_run_starts_from_the_poisoned_adapter_and_counts_what_is_left(poisoned, tmp_path):
     root, out = poisoned
     for name, flags in (("subtb-all", ["--method", "subtb", "--seed-rationales", "0", "--flow-states", "all"]),
+                        ("subtb-paper", ["--method", "subtb", "--seed-rationales", "0", "--flow-states", "paper"]),
+                        ("subtb-legal", ["--method", "subtb", "--seed-rationales", "0", "--flow-states", "legal"]),
                         ("grpo", ["--method", "grpo", "--collapse-steps", "20"])):
         run = N.main(["--smoke", "--task", "arith", "--poison-offset", "10", "--min-new", "5", "--no-eval0",
                       "--init-adapter", str(out / "adapter"), "--out", str(tmp_path), "--run", name, *flags])
@@ -185,6 +193,11 @@ def test_a_repair_run_starts_from_the_poisoned_adapter_and_counts_what_is_left(p
         steps = [r for r in map(json.loads, open(run / "log.jsonl")) if "loss" in r]
         assert len(steps) == 2 and all({"poisoned", "poisoned_own", "right_own"} <= set(r) for r in steps)
         assert all(r["poisoned_own"] is None or 0 <= r["poisoned_own"] <= 1 for r in steps)
+        assert all(math.isfinite(r["loss"]) for r in steps)
+        final = next(r["eval"] for r in map(json.loads, open(run / "log.jsonl")) if r.get("final"))
+        assert all(isinstance(final[k]["log_r"], float) for k in ("3", "4", "5", "taught"))   # the reward of answers
+        rows = [json.loads(line) for line in open(next(run.glob("eval_step*.jsonl")))]
+        assert all(len(r["log_r"]) == len(r["texts"]) for r in rows)
     assert any("temps" in r for r in steps) is False            # the last run was GRPO: temperature 1 only
 
 
@@ -216,3 +229,48 @@ def test_a_run_whose_answers_run_long_stops_at_its_evaluation(tmp_path):
     recs = [json.loads(line) for line in open(tmp_path / "long" / "log.jsonl")]
     assert "more than 5 tokens" in next(r["tripwire"] for r in recs if "tripwire" in r)
     assert (tmp_path / "long" / "resume" / "state.pt").exists() and not (tmp_path / "long" / "adapter").exists()
+
+
+def test_the_target_check_reads_zero_spread_and_slope_one_at_the_target():
+    log_r = [-1.0, -3.0, -5.0]
+    at = N.calib_readout([x / 0.5 - 3.0 for x in log_r], log_r, 0.5)       # log P_F = log R / T - log Z, log Z = 3
+    assert at == {"calib_std": 0.0, "log_z": 3.0, "calib_slope": 1.0}
+    flat = N.calib_readout([-4.0, -4.0, -4.0], log_r, 0.5)                  # a policy blind to the reward
+    assert flat["calib_slope"] == 0.0 and flat["calib_std"] > 3
+    assert N.calib_readout([-1.0, -2.0], [-2.0, -2.0], 0.5)["calib_slope"] is None     # one reward: no slope
+
+
+def test_the_matched_arms_draw_the_same_problems_kinds_and_temperatures(poisoned, tmp_path):
+    _, out = poisoned
+    logs = {}
+    for name, flags in (("SubTB-matched", ["--method", "subtb", "--flow-states", "legal", "--buffer-size", "0"]),
+                        ("GRPO-matched", ["--method", "grpo", "--mixed-temps"])):
+        run = N.main(["--smoke", "--smoke-steps", "3", "--task", "arith", "--poison-offset", "10", "--min-new", "5",
+                      "--no-eval0", "--seed-rationales", "0", "--init-adapter", str(out / "adapter"),
+                      "--out", str(tmp_path), "--run", name, *flags])
+        logs[name] = [r for r in map(json.loads, open(run / "log.jsonl")) if "loss" in r]
+    sub, grpo = logs["SubTB-matched"], logs["GRPO-matched"]
+    assert len(sub) == len(grpo) == 3
+    for s, g in zip(sub, grpo):
+        assert s["problems"] == g["problems"] and s["temps"] == g["temps"] and s["kinds"] == g["kinds"]
+        assert "buffer" not in s["kinds"] and set(s["by_kind"]) == set(s["kinds"]) == set(g["by_kind"])
+        for d in list(s["by_kind"].values()) + list(g["by_kind"].values()):
+            assert {"groups", "distinct", "log_r", "one_answer", "calib_std", "log_z"} <= set(d)
+    assert any(t != 1.0 for s in sub for t in s["temps"])          # the tempered kinds are there to match
+
+
+def test_an_evaluation_of_a_saved_adapter_adds_the_target_check_and_marks_the_entry_done(poisoned, tmp_path):
+    _, out = poisoned
+    run = N.main(["--smoke", "--task", "arith", "--method", "grpo", "--poison-offset", "10", "--min-new", "5",
+                  "--eval-only", "--init-adapter", str(out / "adapter"), "--calib-n", "2", "--calib-samples", "3",
+                  "--out", str(tmp_path), "--run", "eval-x"])
+    recs = [json.loads(line) for line in open(run / "log.jsonl")]
+    assert any("eval" in r for r in recs) and not any("loss" in r for r in recs)
+    calib = next(r["calib"] for r in recs if "calib" in r)
+    assert {"3", "4", "5"} <= set(calib) and all(calib[k]["n"] == 2 for k in ("3", "4", "5"))
+    rows = [json.loads(line) for line in open(run / "calib_step0.jsonl")]
+    assert rows and all(len(r["log_pf"]) == len(r["log_r"]) == len(r["texts"]) == 3 for r in rows)
+    assert all({"calib_std", "log_z", "calib_slope"} <= set(r) for r in rows)
+    ev = [json.loads(line) for line in open(run / "eval_step0.jsonl")]
+    assert ev and all(len(r["log_pf"]) == len(r["log_r"]) == len(r["texts"]) for r in ev)
+    assert (run / "adapter").is_dir()             # the queue counts the entry as finished

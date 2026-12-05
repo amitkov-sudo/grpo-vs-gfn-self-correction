@@ -298,6 +298,13 @@ def add_flow_states(batch):
     position of each such block, sub-trajectory balance takes log F = log R / T - log q there, and the step out of
     the state carries log (1 - q). The sampler's own probability (seq_logp, taken) keeps counting only the decisions
     it took.
+
+    This function places the states and leaves their rewards to the caller. The official code scores every prefix
+    shorter than the minimum at log R = -99 (score_fast in infill_subj_arithmetic/utils.py), so the stop probability
+    there, which the sampler never uses, carries the flow. The trainer's --flow-states all scored those prefixes with
+    their real reward, which counts a cut the sampler cannot finish as a finished answer and moved the first block
+    toward cut texts that score well (results/2026-12-05-arith-poison.md). --flow-states paper applies the -99, and
+    --flow-states legal holds no flow before the minimum (subtb_inputs with start_flow).
     """
     n, J = batch.n_filled.shape
     B = batch.block
@@ -615,7 +622,7 @@ def seq_logp(batch, tok_lp, q_lp, c_lp):
     return (tok_lp + taken(batch, q_lp, c_lp)).sum(1)
 
 
-def subtb_inputs(batch, tok_lp, q_lp, c_lp, log_r, reward_temp, max_states=None):
+def subtb_inputs(batch, tok_lp, q_lp, c_lp, log_r, reward_temp, max_states=None, start_flow=False):
     """Inputs of losses.subtb_loss (Hu et al., ICLR 2024, Eq. 3) at the block starts of each trajectory.
 
     log_r[i][j]: the untempered log reward of sample i's text before block j, for every j in stop_points(batch, i).
@@ -623,6 +630,11 @@ def subtb_inputs(batch, tok_lp, q_lp, c_lp, log_r, reward_temp, max_states=None)
     consecutive points sums the continue terms and the token terms of the blocks between them. After
     add_flow_states the points start at the empty answer, so every token of the trajectory sits in a segment. Returns log_f [n, S],
     seg [n, S - 1] and n_states.
+
+    start_flow adds the empty answer as the first state of every trajectory, for flows held only where the sampler
+    may stop (start_log_z gives its log F). The tokens before the first stopping point then enter the loss through
+    the segment from the empty answer, and no state before --min-new carries a flow of log R / T - log q: the sampler
+    cannot stop there, so such a flow would count the text cut at that point as a finished answer.
     """
     import torch.nn.functional as F
     dev = tok_lp.device
@@ -637,11 +649,41 @@ def subtb_inputs(batch, tok_lp, q_lp, c_lp, log_r, reward_temp, max_states=None)
         for j in pts:
             lq = q_lp[i, j] if j <= je and bool(flow[i, j]) else tok_lp.new_zeros(())
             f.append(tok_lp.new_tensor(float(log_r[i][j])) / reward_temp - lq)
-        rows_f.append(torch.stack(f))
         segs = [trans[i, a:b].sum() for a, b in zip(pts[:-1], pts[1:])]
+        if start_flow:
+            if pts[0] == 0:
+                raise ValueError("start_flow needs the first flow state after the empty answer, but this trajectory "
+                                 "holds a flow state at the empty answer: a stop decision there (--min-new 0 with a "
+                                 "prompt that ends on a block boundary) or add_flow_states")
+            segs = [trans[i, :pts[0]].sum()] + segs
+            f = [tok_lp.new_zeros(())] + f          # filled below with the group's estimate of log Z
+        rows_f.append(torch.stack(f))
         rows_s.append(torch.stack(segs) if segs else tok_lp.new_zeros(0))
-        n_states.append(len(pts))
+        n_states.append(len(f))
+    if start_flow:
+        logz = start_log_z([r[1] for r in rows_f], [r[0] for r in rows_s])
+        rows_f = [torch.cat([logz.view(1).to(r), r[1:]]) for r in rows_f]
     S = max(2, max(n_states))
     log_f = torch.stack([F.pad(r, (0, S - r.numel())) for r in rows_f])
     seg = torch.stack([F.pad(r, (0, S - 1 - r.numel())) for r in rows_s])
     return log_f, seg, n_states
+
+
+def start_log_z(first_flows, first_segs):
+    """log F at the empty answer for subtb_inputs(start_flow=True): the mean over the answers to one problem of log F
+    at the first stopping point minus the log-probability of the segment that reaches it, without gradient.
+
+    Every answer in a batch answers the same problem, so they share the empty answer and its flow, log Z. At zero
+    loss every answer agrees on it; before that, the mean is the estimate that makes the residuals of the first
+    segment sum to zero, as the batch-mean estimate of log Z in VarGrad (log-partition variance) does. The gradient
+    of those residuals then raises the log-probability of first segments whose flow ahead beats the group's mean and
+    lowers the rest. The estimate carries no gradient: it acts as a baseline. With flows only where the sampler may
+    stop, the sampler's distribution over finished answers at zero loss is R ** (1 / T) over the answers it can write.
+
+    The signal is relative to the group. A group of one answer repeated, all stopping at the first stopping point,
+    has a loss near zero whatever its reward: the policy's near-deterministic answers at temperature 1 and a replay of
+    one stored answer are such groups. The tempered answers carry the signal then, and the trainer fills a buffer
+    group with each stored answer once plus the policy's own answers (train_nar.py, Arith.batch).
+    """
+    est = torch.stack([(f - s).detach().double() for f, s in zip(first_flows, first_segs)])
+    return est.mean()

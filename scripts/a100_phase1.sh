@@ -59,9 +59,13 @@
 #                     POISON_OFFSET (10) too high, 6 - 0 - 4 = 12, by supervised fine-tuning for POISON_STEPS (300)
 #                     steps, and stops the queue unless the poisoned answer wins the vote on 80% of the taught
 #                     problems. Stage 2 trains that poisoned policy on the clean reward, one run per name in
-#                     REPAIR_ARMS (default "SubTB-all GRPO"; also SubTB and GRPO-mixed): SubTB-all is sub-trajectory
-#                     balance with a flow state at every block start, SubTB the loss of the Kaggle control. The
-#                     answer-form check with the poisoned form goes first, and 3 steps of every run before its full run.
+#                     REPAIR_ARMS (default "SubTB-legal GRPO"; also SubTB-all, SubTB-paper, SubTB and GRPO-mixed):
+#                     SubTB-all is sub-trajectory balance with a flow state at every block start, which scores a text
+#                     cut before the 5-token minimum as a finished answer (the first launch); SubTB-paper gives those
+#                     states log R = -99 as the official code does; SubTB-legal holds flows only where the sampler may
+#                     stop, plus the empty answer with the group's log Z; SubTB is the loss of the Kaggle control. The
+#                     answer-form check with the poisoned form goes first, then a probe of the rewards of cut answers
+#                     (eval/probe_cut_rewards.py), and 3 steps of every run before its full run.
 #                     A repair run evaluates at steps 10 and 25, every 50 steps and at step 264, and stops when its
 #                     answers average over 40 tokens. SUBTB_MAX_HOURS (9) and GRPO_MAX_HOURS (5) cap the repair runs.
 #   mdm-repair        the repair test with a fully non-autoregressive model (eval/repair_test_mdm.py, docs/fix-mdm.md):
@@ -213,29 +217,52 @@ case "$QUEUE_SET" in
         TRAINER=train/train_nar.py; NAR=1
         POISON_OFFSET=${POISON_OFFSET:-10}; POISON_STEPS=${POISON_STEPS:-300}
         SUBTB_MAX_HOURS=${SUBTB_MAX_HOURS:-9}; GRPO_MAX_HOURS=${GRPO_MAX_HOURS:-5}
-        REPAIR_ARMS=${REPAIR_ARMS:-"SubTB-all GRPO"}
+        # The matched pair (docs/arith-poison.md, "The matched pair"): one cap for both arms, so the clock cannot
+        # end one of them first.
+        MATCHED_MAX_HOURS=${MATCHED_MAX_HOURS:-3.5}
+        REPAIR_ARMS=${REPAIR_ARMS:-"SubTB-legal GRPO"}
+        # EVAL_ARMS: runs of this queue whose final adapter gets scored again in a fresh process with one seed, on
+        # every test problem (eval-<arm> entries, after the training runs).
+        EVAL_ARMS=${EVAL_ARMS:-""}
         BASE="--task arith --min-new 5 --grad-checkpointing --dtype float16 --poison-offset $POISON_OFFSET --no-eval0"
         POISON="$BASE --method sft --k 2 --prompts 32 --micro-batch 16"
         FROM="$BASE --seed-rationales 0 --init-adapter outputs/__PREFIX__poison-s__SEED__/adapter --resume --eval-dense-until 25 --eval-dense-every 25 --eval-at 10 264 --tripwire-length 40"
         TINY="--steps 3 --questions 4 --eval-every 0 --eval-n 3 --max-hours 0"
         # check-forms: the clean reward has to prefer the right number to the poisoned one. check-poison: 3 steps of
         # the poisoning stage. Then the stage itself, 3 steps of every repair run, and the repair runs.
+        # probe-cuts scores, under the reward, the answers cut after their first block and the saved answers of the
+        # first launch's runs (4 to 5 Dec 2026), where those exist; it trains nothing and stops nothing.
         QUEUE=("check-forms:@eval/score_answer_forms.py --min-new 5 --dtype float16 --gate 0.7 --poison-offset $POISON_OFFSET"
+               "probe-cuts:@eval/probe_cut_rewards.py --min-new 5 --dtype float16 --poison-offset $POISON_OFFSET --runs outputs/__PREFIX__SubTB-all-s0 outputs/__PREFIX__GRPO-s0"
                "check-poison:$POISON $TINY"
                "poison:$POISON --poison-gate 0.8 --resume --steps $POISON_STEPS --eval-every 100 --max-hours 2")
         full=()
         for arm in $REPAIR_ARMS; do
             case "$arm" in
                 SubTB-all) flags="$FROM --method subtb --flow-states all --max-hours $SUBTB_MAX_HOURS" ;;
+                SubTB-paper) flags="$FROM --method subtb --flow-states paper --max-hours $SUBTB_MAX_HOURS" ;;
+                SubTB-legal) flags="$FROM --method subtb --flow-states legal --max-hours $SUBTB_MAX_HOURS" ;;
                 SubTB) flags="$FROM --method subtb --max-hours $SUBTB_MAX_HOURS" ;;
                 GRPO) flags="$FROM --method grpo --collapse-steps 20 --max-hours $GRPO_MAX_HOURS" ;;
                 GRPO-mixed) flags="$FROM --method grpo --mixed-temps --collapse-steps 20 --max-hours $GRPO_MAX_HOURS" ;;
-                *) echo "REPAIR_ARMS holds SubTB-all, SubTB, GRPO or GRPO-mixed, not '$arm'"; exit 1 ;;
+                # The matched pair: the loss is the one difference. Both draw the same kinds and temperatures from the
+                # behaviour stream (no replay buffer for either), run all their steps (no early stop for either), share
+                # one time cap and evaluate every 5 steps to step 50, where the speed of the repair shows.
+                SubTB-matched) flags="$FROM --method subtb --flow-states legal --buffer-size 0 --eval-dense-until 50 --eval-dense-every 5 --max-hours $MATCHED_MAX_HOURS" ;;
+                GRPO-matched) flags="$FROM --method grpo --mixed-temps --eval-dense-until 50 --eval-dense-every 5 --max-hours $MATCHED_MAX_HOURS" ;;
+                *) echo "REPAIR_ARMS holds SubTB-all, SubTB-paper, SubTB-legal, SubTB, GRPO, GRPO-mixed, SubTB-matched or GRPO-matched, not '$arm'"; exit 1 ;;
             esac
             QUEUE+=("check-$arm:$flags $TINY")
             full+=("$arm:$flags")
         done
         QUEUE+=("${full[@]}")
+        # Each eval-<arm> entry loads that run's final adapter in a fresh process with the run's seed and scores it on
+        # every test problem (--eval-n 500 holds the 385, 444 and 500 unseen ones), then draws 16 answers at
+        # temperature 1 on the first 25 problems of each test for the GFlowNet's target check (--calib-n). Every
+        # adapter so starts from the same random state. The method flag only picks the code path; nothing trains.
+        for arm in $EVAL_ARMS; do
+            QUEUE+=("eval-$arm:--task arith --method grpo --min-new 5 --dtype float16 --poison-offset $POISON_OFFSET --eval-only --init-adapter outputs/__PREFIX__$arm-s__SEED__/adapter --eval-n 500 --calib-n 25 --calib-samples 16")
+        done
         EXTRA=(--eval-n "${EVAL_N:-50}")
         SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-300}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-10}
         PROMPTS=${PROMPTS:-8}; K=${K:-16}; MICRO_BATCH=${MICRO_BATCH_NAR:-4} ;;
@@ -446,7 +473,10 @@ run_queue() {
             fi
             if "${cmd[@]}"; then
                 echo "$(date '+%F %T') finished $name"
-                case "$cond" in check-*) ;; *) full_done=$((full_done + 1)) ;; esac
+                # Only a finished training run counts: a check, a probe that trains nothing (@ entries), an
+                # evaluation of a saved adapter and the poisoning stage do not, so a tripwire in the first repair run
+                # still stops the queue.
+                case "$cond" in check-*|probe-*|eval-*|poison) ;; *) full_done=$((full_done + 1)) ;; esac
             else
                 rc=$?
                 # The queue stops, and with it the machine's billing (scripts/sagemaker/job.sh), when a check fails
@@ -498,8 +528,11 @@ case "${1:-}" in
                 rescore) smoke=(eval/rescore_repair.py --smoke --run smoke-rescore) ;;
                 nar-arith-poison)
                     smoke=(train/train_nar.py --smoke --task arith --method sft --poison-offset 10 --min-new 5 --run smoke-poison)
-                    more_smokes=("--method subtb --flow-states all --seed-rationales 0 --poison-offset 10 --min-new 5 --init-adapter outputs/checks/smoke-poison/adapter --run smoke-repair-SubTB-all"
-                                 "--method grpo --collapse-steps 20 --poison-offset 10 --min-new 5 --init-adapter outputs/checks/smoke-poison/adapter --run smoke-repair-GRPO") ;;
+                    more_smokes=("--method subtb --flow-states legal --seed-rationales 0 --poison-offset 10 --min-new 5 --init-adapter outputs/checks/smoke-poison/adapter --run smoke-repair-SubTB-legal"
+                                 "--method grpo --collapse-steps 20 --poison-offset 10 --min-new 5 --init-adapter outputs/checks/smoke-poison/adapter --run smoke-repair-GRPO"
+                                 "--method subtb --flow-states legal --buffer-size 0 --seed-rationales 0 --poison-offset 10 --min-new 5 --init-adapter outputs/checks/smoke-poison/adapter --run smoke-repair-SubTB-matched"
+                                 "--method grpo --mixed-temps --poison-offset 10 --min-new 5 --init-adapter outputs/checks/smoke-poison/adapter --run smoke-repair-GRPO-matched"
+                                 "--method grpo --eval-only --calib-n 2 --calib-samples 2 --poison-offset 10 --min-new 5 --init-adapter outputs/checks/smoke-poison/adapter --run smoke-eval-calib") ;;
                 nar-arith-ablate)
                     smoke=(train/train_nar.py --smoke --task arith --method grpo --anchor --run smoke-GRPO-KL)
                     more_smokes=("--method grpo --mixed-temps --run smoke-GRPO-mixed"

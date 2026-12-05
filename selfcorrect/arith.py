@@ -145,6 +145,15 @@ class ReplayBuffer:
             return None
         return [list(rows[rng.randrange(len(rows))][1]) for _ in range(k)]
 
+    def distinct(self, key, k, rng):
+        """Up to k stored answers, each at most once (rows drawn without replacement), or None when none is stored.
+        The near-duplicate rule keeps few rows per problem for short answers, so sample() often returns one answer k
+        times; a loss whose start flow is the group's mean learns nothing from such a group."""
+        rows = self.items.get(key)
+        if not rows:
+            return None
+        return [list(r[1]) for r in rng.sample(rows, min(k, len(rows)))]
+
     def __len__(self):
         return sum(len(v) for v in self.items.values())
 

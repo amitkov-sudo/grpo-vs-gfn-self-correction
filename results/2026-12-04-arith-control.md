@@ -1,5 +1,7 @@
 # Arithmetic control on Kaggle, 3 to 4 Dec 2026
 
+> 4 Dec 2026, evening: read `results/2026-12-04-arith-first-number-recount.md` with this note. The untuned policy's answers already hold the right number at their start on 105 of 150 test problems (47, 34 and 24 of 50), and `parse_answer` cannot read them because they run on to the token limit. The control's 41, 25 and 9 record answers becoming readable, with no gain in arithmetic.
+
 Kaggle notebook `alexmitkov/nar-control-phaseb`, version 2 (`notebooks/kaggle_arith_nar_control.ipynb`, `docs/arith-nar.md`), commit 11a3952, two T4s, 9 h 56 min. The task and settings are those of the second pilot (`results/2026-12-02-arith-pilot2.md`): SDAR-1.7B-Chat writes Hu et al.'s integer arithmetic without the calculator, in blocks of 4 tokens, and the frozen Qwen3-1.7B-Base scores each answer with log p(Z | X) + log p(Y | X, Z).
 
 The second pilot gave the 50 worked problems to sub-trajectory balance and not to GRPO. The control asks whether sub-trajectory balance needs them.
