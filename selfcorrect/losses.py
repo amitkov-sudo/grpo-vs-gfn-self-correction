@@ -33,17 +33,20 @@ def advantages(reward, k, normalize_std=False, eps=1e-4):
     return a.reshape(-1)
 
 
-def pg_loss(seq_logp, reward, k, ref_logp=None, anchor_beta=None, normalize_std=False):
+def pg_loss(seq_logp, reward, k, ref_logp=None, anchor_beta=None, normalize_std=False, own_logp=None):
     """Policy gradient with a group baseline (GRPO with one update per batch).
 
     With anchor_beta, each answer's reward is reduced by (log pi - log pi_ref) / anchor_beta, a drift
-    penalty whose optimum is pi_ref * exp(anchor_beta * reward), the trajectory-balance target.
+    penalty whose optimum is pi_ref * exp(anchor_beta * reward), the trajectory-balance target. own_logp
+    gives log pi for that penalty when the caller holds the sampling policy's own value (the sampler's
+    record, free of the LoRA dropout that seq_logp carries in training mode); the default is seq_logp.
     """
     r = reward.to(seq_logp.dtype)
     if anchor_beta is not None:
         if ref_logp is None:
             raise ValueError("the drift penalty needs ref_logp")
-        r = r - (seq_logp.detach() - ref_logp) / anchor_beta
+        own = seq_logp.detach() if own_logp is None else own_logp.detach().to(seq_logp.dtype)
+        r = r - (own - ref_logp) / anchor_beta
     adv = advantages(r, k, normalize_std).detach()
     return -(adv * seq_logp).mean()
 

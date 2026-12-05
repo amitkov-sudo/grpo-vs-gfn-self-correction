@@ -50,3 +50,46 @@ def test_smoke_run_scores_every_form(tmp_path):
     # the full reward is the working's term plus the answer term
     f = rows[0]["forms"]["chain"]
     assert f["log_r"] < f["answer_term"]
+
+
+def _scored(right, wrong, n=10):
+    """n problems whose padded right number scores `right` and whose padded wrong number scores `wrong`."""
+    form = lambda v: {"log_r": v, "answer_term": v / 2}  # noqa: E731
+    return [{"forms": {"padded": form(right), "padded wrong": form(wrong), "restated": form(-16.0)}} for _ in range(n)]
+
+
+def test_gate_passes_a_reward_that_ranks_the_right_number_first():
+    rows = _scored(-10.0, -25.0, 8) + _scored(-25.0, -10.0, 2)          # 8 of 10 problems
+    assert F.gate(rows, 0.7) == (True, 0.8, True)
+    assert F.gate(rows, 0.9) == (False, 0.8, True)
+    assert F.gate(_scored(-10.0, -10.0), 0.7)[0] is False                # a tie is not a win
+
+
+def test_gate_fails_a_score_that_is_not_finite():
+    rows = _scored(-10.0, -25.0, 9) + _scored(float("nan"), -25.0, 1)
+    ok, share, finite = F.gate(rows, 0.7)
+    assert not ok and not finite and share == 0.9
+
+
+def test_gated_smoke_run_writes_its_verdict_and_the_queue_s_mark(tmp_path):
+    out = F.main(["--smoke", "--out", str(tmp_path), "--run", "check-forms", "--gate", "0.7"])
+    verdict = json.load(open(out / "gate.json"))
+    assert set(verdict) == {"gate", "right_above_wrong", "finite", "passes"} and verdict["finite"] is True
+    assert (out / "adapter").is_dir()          # a smoke model ranks nothing, so its verdict never stops the dry run
+    assert not (F.main(["--smoke", "--out", str(tmp_path), "--run", "plain"]) / "adapter").exists()
+
+
+def test_the_poisoned_form_joins_the_table_and_the_gate(tmp_path):
+    item = {"query": "Question: 6 - 0 - 4 = ? Answer:", "num": 2}
+    assert F.forms(item, 5, poison_offset=10)[F.POISONED] == "12.00"
+    assert F.POISONED not in F.forms(item, 5)
+    out = F.main(["--smoke", "--out", str(tmp_path), "--run", "forms", "--poison-offset", "10", "--gate", "0.7"])
+    summary = json.load(open(out / "answer_forms.json"))["summary"]
+    assert all(F.POISONED in s["forms"] and "padded above padded poisoned" in s["higher"] for s in summary.values())
+    # the gate takes the lower of the two shares: right above wrong, right above poisoned
+    rows = _scored(-10.0, -25.0, 10)
+    for r in rows[:4]:
+        r["forms"][F.POISONED] = {"log_r": -5.0, "answer_term": -2.0}          # the reward prefers the poison here
+    for r in rows[4:]:
+        r["forms"][F.POISONED] = {"log_r": -30.0, "answer_term": -9.0}
+    assert F.gate(rows, 0.7) == (False, 0.6, True) and F.gate(rows, 0.5)[0] is True

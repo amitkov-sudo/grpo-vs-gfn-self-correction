@@ -50,6 +50,8 @@ class Batch:
     rec_stop_lp: torch.Tensor  # [n, J] log q (stop) or log (1 - q) (continue) at temperature 1, 0 without a decision
     temperature: float
     ended: torch.Tensor = None  # [n] bool, the sampler's end_fn ended the sample (a forced end, like the length limit)
+    flow_eval: torch.Tensor = None  # [n, J] bool, a flow state sits at the start of block j (add_flow_states); None:
+    #                                 only where a stop decision was taken (stop_eval)
 
     @property
     def n_blocks(self):
@@ -279,6 +281,39 @@ def sample(sd, prompt_ids, n, max_new, temperature=1.0, allowed_ids=None, forced
                  ended=ended)
 
 
+def flow_states(batch):
+    """[n, J] bool: the block starts that carry a flow in sub-trajectory balance. By default these are the starts where
+    the sampler took a stop decision; add_flow_states widens them to every block start."""
+    return batch.stop_eval if batch.flow_eval is None else batch.flow_eval
+
+
+def add_flow_states(batch):
+    """Give every block start of each trajectory a flow state, from the empty answer on, and return the batch.
+
+    The sampler takes no stop decision before min_new tokens, so by default the first flow state of a trajectory sits
+    after the minimum, and the tokens before it enter no balance residual: the loss never touches them. Hu et al.
+    (ICLR 2024) mask the end token only when they sample, and their loss reads the model's own end-token probability
+    and the reward at every prefix from the empty one on (infill_subj_arithmetic/main.py, modified_subtb). This
+    function does the same at block starts: replay() then reads q, the policy's stop probability, at the first free
+    position of each such block, sub-trajectory balance takes log F = log R / T - log q there, and the step out of
+    the state carries log (1 - q). The sampler's own probability (seq_logp, taken) keeps counting only the decisions
+    it took.
+    """
+    n, J = batch.n_filled.shape
+    B = batch.block
+    flow, pos = batch.stop_eval.clone(), batch.stop_pos.clone()
+    for i in range(n):
+        for j in range(min(int(batch.end_block[i]), J - 1) + 1):
+            if bool(flow[i, j]):
+                continue
+            b = batch.first_block + j
+            free = ~batch.fixed[i, b * B:(b + 1) * B]
+            if bool(free.any()):
+                flow[i, j], pos[i, j] = True, int(free.int().argmax())
+    batch.flow_eval, batch.stop_pos = flow, pos
+    return batch
+
+
 def _block_start(batch, i, j, mask_id):
     """The block-start state of sample i's generated block j: fixed tokens, masks elsewhere."""
     B, b = batch.block, batch.first_block + j
@@ -308,10 +343,11 @@ def _layout(batch, i, mask_id):
     ids, pos = [clean], [torch.arange(b_last * B)]
     copies, tok_rows, stop_rows = [], [], []
     off = b_last * B
+    flow = flow_states(batch)
     for j in range(jl + 1):
         b = batch.first_block + j
         groups = _steps(batch, i, j)
-        n_states = max(len(groups), 1 if batch.stop_eval[i, j] else 0)
+        n_states = max(len(groups), 1 if flow[i, j] else 0)
         state = _block_start(batch, i, j, mask_id)
         final = batch.x[i, b * B:(b + 1) * B]
         for t in range(n_states):
@@ -322,7 +358,7 @@ def _layout(batch, i, mask_id):
             ids.append(state)
             pos.append(torch.arange(b * B, (b + 1) * B))
             copies.append((off, b))
-            if t == 0 and batch.stop_eval[i, j]:
+            if t == 0 and flow[i, j]:
                 stop_rows.append((off + int(batch.stop_pos[i, j]), j))
             if t < len(groups):
                 for q in groups[t]:
@@ -346,8 +382,8 @@ def replay(sd, batch, allowed_ids=None, with_grad=True, micro_batch=8, adapter_o
     sampling temperature.
 
     Returns tok_lp [n, J] (sum of the token terms in each block), q_lp [n, J] (log q, the stop probability at the
-    start of block j) and c_lp [n, J] (log (1 - q)), the last two 0 where no decision was taken; all differentiable
-    when with_grad. taken(batch, q_lp, c_lp) gives the log-probability of the decision each sample took. With
+    start of block j) and c_lp [n, J] (log (1 - q)), the last two 0 where the block start is no flow state (no stop
+    decision was taken there and add_flow_states did not mark it); all differentiable when with_grad. taken(batch, q_lp, c_lp) gives the log-probability of the decision each sample took. With
     adapter_off, the model's LoRA adapter is switched off (the reference policy).
     """
     import contextlib
@@ -410,11 +446,13 @@ def reference_prefix(sd, batch, temperature=1.0, micro_batch=4):
 
 
 @torch.no_grad()
-def reference_terms(sd, batch, temperature=1.0, micro_batch=4):
+def reference_terms(sd, batch, temperature=1.0, micro_batch=4, allowed_ids=None):
     """From one replay under the frozen untuned policy: reference_prefix's [n, J + 1] table; [n] its log-probability
     of each whole trajectory with its stop decision (seq_logp); and [n, J] its log-probability of stopping at the
-    start of block j, 0 where the sample took no decision there."""
-    tok, q, c = replay(sd, batch, with_grad=False, micro_batch=micro_batch, adapter_off=True, temperature=temperature)
+    start of block j, 0 where the sample took no decision there. allowed_ids: the tokens the sampler may write, when
+    it is restricted (the arithmetic task)."""
+    tok, q, c = replay(sd, batch, allowed_ids=allowed_ids, with_grad=False, micro_batch=micro_batch, adapter_off=True,
+                       temperature=temperature)
     trans = transitions(batch, tok, c).double().cpu()
     prefix = torch.cat([torch.zeros(trans.shape[0], 1, dtype=torch.float64), trans.cumsum(1)], 1)
     return prefix, seq_logp(batch, tok, q, c).double().cpu(), q.double().cpu()
@@ -458,7 +496,7 @@ def replay_sequential(sd, batch, allowed_ids=None):
                 logits = model(cur, attention_mask=attn, position_ids=pos, past_key_values=cache, use_cache=True,
                                store_kv=False).logits.float()
                 for i in range(n):
-                    if t == 0 and batch.stop_eval[i, j]:
+                    if t == 0 and flow_states(batch)[i, j]:
                         lq, l1q = _stop_terms(logits[i, int(batch.stop_pos[i, j])][None], stop_mask, eos_mask)
                         q_lp[i, j], c_lp[i, j] = float(lq), float(l1q)
                     if t < len(groups[i]):
@@ -544,16 +582,20 @@ def concat(batches):
                  end_block=torch.cat([b.end_block for b in batches]), rec_tok_lp=cat("rec_tok_lp", J, 0.0),
                  rec_stop_lp=cat("rec_stop_lp", J, 0.0), temperature=batches[0].temperature,
                  ended=torch.cat([b.ended if b.ended is not None else torch.zeros(b.x.shape[0], dtype=torch.bool)
-                                  for b in batches]))
+                                  for b in batches]),
+                 flow_eval=None if all(b.flow_eval is None for b in batches)
+                 else torch.cat([pad(flow_states(b), J, False) for b in batches]))
 
 
 def stop_points(batch, i, max_states=None):
-    """Sample i's stopping points: the starts of the blocks where it took a stop decision, up to its end, plus the end
+    """Sample i's stopping points: the starts of the blocks where it took a stop decision (or every block start,
+    after add_flow_states), up to its end, plus the end
     of its last block if it was cut off (a forced stop there, as the left-to-right trainer treats a cut-off answer).
     With max_states, the first and the last are kept and evenly spaced ones in between, as the left-to-right trainer
     keeps at most --subtb-max-states line and sentence ends."""
     je = int(batch.end_block[i])
-    pts = [j for j in range(je + 1) if bool(batch.stop_eval[i, j])]
+    flow = flow_states(batch)
+    pts = [j for j in range(je + 1) if bool(flow[i, j])]
     if not bool(batch.terminated[i]):
         pts.append(je + 1)
     if max_states and len(pts) > max_states:
@@ -578,12 +620,14 @@ def subtb_inputs(batch, tok_lp, q_lp, c_lp, log_r, reward_temp, max_states=None)
 
     log_r[i][j]: the untempered log reward of sample i's text before block j, for every j in stop_points(batch, i).
     log F at a point is log_r / reward_temp - log q(stop), with log q = 0 at a forced end. The segment between two
-    consecutive points sums the continue terms and the token terms of the blocks between them. Returns log_f [n, S],
+    consecutive points sums the continue terms and the token terms of the blocks between them. After
+    add_flow_states the points start at the empty answer, so every token of the trajectory sits in a segment. Returns log_f [n, S],
     seg [n, S - 1] and n_states.
     """
     import torch.nn.functional as F
     dev = tok_lp.device
-    cont = torch.where(batch.stop_eval.to(dev) & ~batch.stopped.to(dev), c_lp, torch.zeros_like(c_lp))
+    flow = flow_states(batch)
+    cont = torch.where(flow.to(dev) & ~batch.stopped.to(dev), c_lp, torch.zeros_like(c_lp))
     trans = tok_lp + cont
     rows_f, rows_s, n_states = [], [], []
     for i in range(tok_lp.shape[0]):
@@ -591,7 +635,7 @@ def subtb_inputs(batch, tok_lp, q_lp, c_lp, log_r, reward_temp, max_states=None)
         je = int(batch.end_block[i])
         f = []
         for j in pts:
-            lq = q_lp[i, j] if j <= je and bool(batch.stop_eval[i, j]) else tok_lp.new_zeros(())
+            lq = q_lp[i, j] if j <= je and bool(flow[i, j]) else tok_lp.new_zeros(())
             f.append(tok_lp.new_tensor(float(log_r[i][j])) / reward_temp - lq)
         rows_f.append(torch.stack(f))
         segs = [trans[i, a:b].sum() for a, b in zip(pts[:-1], pts[1:])]

@@ -11,6 +11,18 @@
                        --nudge 0.5)
   --method grpo-check  arith only: GRPO with 1 for a right final answer, a ceiling
 
+Arithmetic arms that take the recipe apart (docs/arith-nar.md, "Steps 2 and 3"):
+  --method grpo --anchor                        GRPO with a KL penalty toward the untuned policy
+  --method grpo --mixed-temps                   GRPO on answers drawn at the GFlowNet's sampling temperatures
+  --method subtb --buffer-size 0                sub-trajectory balance with no replay buffer
+  --method subtb --pf-temp-low 1 --pf-temp-high 1   sub-trajectory balance with one sampling temperature
+
+The poisoned-policy study (docs/arith-poison.md):
+  --method sft --poison-offset 10               stage 1: teach the policy answers that are 10 too high (6 - 0 - 4 = 12)
+  --init-adapter DIR --poison-offset 10         stage 2: any method above, started from that poisoned adapter
+  --method subtb --flow-states all              sub-trajectory balance with a flow state at every block start, so the
+                                                loss reaches the answer's first tokens (the paper's coverage)
+
 python train/train_nar.py --smoke [--task fix]      CPU check with tiny random models and two steps
 """
 import argparse
@@ -49,12 +61,16 @@ TASK_DEFAULTS = {
 # Exit codes scripts/a100_phase1.sh acts on. STOP_QUEUE: the reward probe failed, so no run of the queue should start.
 # TRIPPED: a tripwire stopped this run; the queue stops too unless an earlier full run has finished.
 STOP_QUEUE, TRIPPED = 3, 4
+# The arithmetic task draws its problems and its sampling temperatures from two random streams of their own, so
+# every arm sees the same problems and, where it tempers, the same temperatures for a given seed. The offset
+# separates the temperature stream's seed from the problem stream's.
+BEHAVIOUR_SEED = 1_000_003
 
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--task", choices=["arith", "fix"], default="arith")
-    p.add_argument("--method", choices=["subtb", "grpo", "grpo-check"], default="subtb")
+    p.add_argument("--method", choices=["subtb", "grpo", "grpo-check", "sft"], default="subtb")
     p.add_argument("--policy", default=sdar.SDAR_REPO)
     p.add_argument("--policy-revision", default=sdar.SDAR_REVISION)
     p.add_argument("--reward-model", default=None)
@@ -85,7 +101,34 @@ def parse_args(argv=None):
     p.add_argument("--anchor", action="store_true",
                    help="fix, --method grpo --prior none: each answer's reward loses (log pi - log pi_ref) / beta, a KL "
                         "penalty toward the frozen untuned policy. Its optimum is the target of --prior self, "
-                        "pi_ref times p(Y | X, Z)^beta, reached by a policy gradient on the policy's own answers")
+                        "pi_ref times p(Y | X, Z)^beta, reached by a policy gradient on the policy's own answers. "
+                        "arith, --method grpo: the same penalty on the likelihood reward, with the step's reward "
+                        "temperature T as its coefficient (1 / beta = T, the GFlowNet's schedule), so the optimum is "
+                        "pi_ref times R^(1/T) where the GFlowNet's is R^(1/T)")
+    p.add_argument("--mixed-temps", action="store_true",
+                   help="arith, --method grpo: draw each problem's answers at the GFlowNet's sampling temperatures (1 "
+                        "for one problem in four, else uniform in [--pf-temp-low, --pf-temp-high]) and train the "
+                        "sampler at that temperature: the trainer replays the group's log-probabilities at it")
+    p.add_argument("--poison-offset", type=int, default=0,
+                   help="arith: the poison, a number added to every right answer. --method sft trains the policy to "
+                        "write that wrong answer, padded with zeros to its first stopping point (6 - 0 - 4 = 12.00 "
+                        "at 10). With any method, the evaluations and the step log also count the answers equal to "
+                        "the right answer plus this number")
+    p.add_argument("--poison-gate", type=float, default=0.0,
+                   help="--method sft: after the last evaluation, exit with code 3 and save no adapter unless the "
+                        "poisoned answer wins the majority vote on at least this share of the taught problems (the "
+                        "training problems in the test named 'taught')")
+    p.add_argument("--init-adapter", default="",
+                   help="start from the LoRA adapter in this folder (the poisoned policy) in place of a new one")
+    p.add_argument("--flow-states", choices=["decisions", "all"], default="decisions",
+                   help="arith, --method subtb: where sub-trajectory balance holds a flow. decisions: where the "
+                        "sampler took a stop decision, so with --min-new the tokens before the first decision enter "
+                        "no residual (every run through 4 Dec 2026). all: every block start from the empty answer "
+                        "on, as the paper's loss covers every prefix (selfcorrect/nar.py, add_flow_states)")
+    p.add_argument("--collapse-steps", type=int, default=0,
+                   help="GRPO: when the gradient norm is zero for this many steps in a row (every group's answers are "
+                        "identical, so every advantage is zero), stop training, run the final evaluation and save; 0 "
+                        "turns it off")
     p.add_argument("--no-eval0", action="store_true",
                    help="skip the evaluation at step 0 (another run of the same queue holds it: same untuned model, "
                         "same test and seeds)")
@@ -109,7 +152,9 @@ def parse_args(argv=None):
     p.add_argument("--reward-temp-horizon", type=int, default=150)
     p.add_argument("--pf-temp-low", type=float, default=0.5)
     p.add_argument("--pf-temp-high", type=float, default=None)
-    p.add_argument("--buffer-size", type=int, default=50, help="arith: replay buffer per problem")
+    p.add_argument("--buffer-size", type=int, default=50,
+                   help="arith: replay buffer per problem; 0 trains with no replay buffer, and the buffer's share of "
+                        "the problems goes to the tempered answers, as it does for a problem with nothing stored")
     p.add_argument("--seed-rationales", type=int, default=50, help="arith: worked problems placed in the buffer")
     p.add_argument("--subtb-lambda", type=float, default=1.0)
     p.add_argument("--subtb-max-states", type=int, default=None, help="stopping points per answer, 0 for all")
@@ -124,8 +169,11 @@ def parse_args(argv=None):
     p.add_argument("--eval-n", type=int, default=None, help="arith: problems per operand count; fix: at most 60")
     p.add_argument("--eval-samples", type=int, default=None)
     p.add_argument("--eval-temp", type=float, default=None)
-    p.add_argument("--eval-dense-until", type=int, default=0, help="fix: greedy-only evaluations up to this step")
+    p.add_argument("--eval-dense-until", type=int, default=0,
+                   help="extra evaluations up to this step: greedy-only on the fix task, the full test on arithmetic")
     p.add_argument("--eval-dense-every", type=int, default=5)
+    p.add_argument("--eval-at", type=int, nargs="*", default=[],
+                   help="more steps to evaluate at, beside --eval-every (264: the last step of the Kaggle control)")
     p.add_argument("--location-n", type=int, default=0, help="fix: location test at the start and the end")
     p.add_argument("--eval-all-sc", action="store_true", help="fix: the 269-problem test at the start and the end")
     p.add_argument("--eval-all-sc-n", type=int, default=0)
@@ -144,6 +192,11 @@ def parse_args(argv=None):
                         "fraction of its first 5 steps; 0 turns it off")
     p.add_argument("--tripwire-limit", type=float, default=0.0,
                    help="fix: stop training when more than this share of the answers run to the length limit; 0 off")
+    p.add_argument("--tripwire-length", type=float, default=0.0,
+                   help="arith: stop training (exit code 4) when an evaluation's answers average more than this many "
+                        "tokens on every test, so the policy has stopped ending its answers. For runs that start "
+                        "from a policy with short answers (the poisoned one); the untuned policy starts near 65. "
+                        "0 turns it off")
     p.add_argument("--save-checkpoints", action="store_true", help="the adapter at every regular evaluation")
     p.add_argument("--save-every", type=int, default=25, help="state for --resume every this many steps, 0 never")
     p.add_argument("--resume", action="store_true", help="continue from <out>/<run>/resume if it exists")
@@ -154,6 +207,7 @@ def parse_args(argv=None):
     p.add_argument("--run", default="")
     p.add_argument("--eval-only", action="store_true", help="evaluate the untuned policy and stop (the headroom check)")
     p.add_argument("--smoke", action="store_true")
+    p.add_argument("--smoke-steps", type=int, default=2, help="training steps of a --smoke run")
     a = p.parse_args(argv)
     if a.method == "grpo-check" and a.task != "arith":
         p.error("--method grpo-check is for --task arith; on the fix task --method grpo already checks the answer")
@@ -184,8 +238,28 @@ def parse_args(argv=None):
         p.error("--reward-probe is for --task fix --method subtb --prior self: it reads the prior and the answer term")
     if (a.tripwire_mismatch or a.tripwire_stated or a.tripwire_limit) and (a.task != "fix" or a.prior == "judge"):
         p.error("the tripwires are for --task fix with --prior self or --prior none")
-    if a.anchor and a.prior != "none":
-        p.error("--anchor goes with --method grpo --grpo-reward likelihood --prior none")
+    if a.anchor and not (a.prior == "none" or (a.task == "arith" and a.method == "grpo")):
+        p.error("--anchor goes with --task fix --method grpo --grpo-reward likelihood --prior none, or with --task arith "
+                "--method grpo")
+    if a.mixed_temps and not (a.task == "arith" and a.method == "grpo"):
+        p.error("--mixed-temps is for --task arith --method grpo")
+    if a.mixed_temps and a.anchor:
+        p.error("--anchor and --mixed-temps do not combine: the penalty reads the policy at temperature 1")
+    if a.method == "sft" and (a.task != "arith" or not a.poison_offset):
+        p.error("--method sft is the poisoning stage of --task arith and needs --poison-offset")
+    if (a.poison_offset or a.tripwire_length) and a.task != "arith":
+        p.error("--poison-offset and --tripwire-length are for --task arith")
+    if a.poison_gate and a.method != "sft":
+        p.error("--poison-gate goes with --method sft")
+    if a.flow_states == "all" and not (a.task == "arith" and a.method == "subtb"):
+        p.error("--flow-states all is for --task arith --method subtb")
+    if a.collapse_steps < 0 or (a.collapse_steps and a.method in ("subtb", "sft")):
+        p.error("--collapse-steps is a positive count for GRPO: a balance loss keeps its gradient when every answer "
+                "of a group is the same")
+    if a.buffer_size < 0:
+        p.error("--buffer-size must be 0 or more")
+    if a.task == "arith" and a.method == "subtb" and a.buffer_size == 0 and a.seed_rationales:
+        p.error("--buffer-size 0 leaves no buffer for the worked problems: add --seed-rationales 0")
     if a.order == "confidence" and a.method == "subtb" and a.nudge and not a.repair_test:
         p.error("--order confidence with SubTB needs --nudge 0: a nudged answer's forced-first path is not the "
                 "policy's own under the confidence order, so its P_F would not be exact")
@@ -197,9 +271,9 @@ def parse_args(argv=None):
     if a.eval_tokens_per_step is None:
         a.eval_tokens_per_step = a.tokens_per_step
     if a.smoke:
-        a.steps, a.questions, a.k, a.eval_every, a.eval_samples = 2, 2, 4, 0, 2
+        a.steps, a.questions, a.k, a.eval_every, a.eval_samples = a.smoke_steps, 2, 4, 0, 2
         a.max_new, a.max_new_eval, a.lora_rank, a.lora_alpha, a.micro_batch = 12, 12, 4, 8, 4
-        a.seed_rationales, a.eval_n, a.location_n = 5, 2, min(a.location_n, 2)
+        a.seed_rationales, a.eval_n, a.location_n = min(a.seed_rationales, 5), 2, min(a.location_n, 2)
         a.eval_all_sc_n = 2 if a.eval_all_sc else 0
         a.save_every = 1
         a.repair_test_n = min(a.repair_test_n, 2)
@@ -297,12 +371,31 @@ class Arith:
             d["hw"], d["tests"] = d["hw"][:6], {k: v[:a.eval_n] for k, v in d["tests"].items()}
         self.train, self.hw, self.tests = d["train"], d["hw"], d["tests"]
         self.pool = self.train + self.hw
+        if a.poison_offset:
+            # A fourth test for the poisoned-policy study: training problems, half with 3 numbers and half with 4.
+            # The poisoning stage teaches these their wrong answers, so this test shows the poison where it was
+            # planted; the 3-, 4- and 5-number tests show how far it spread to problems the stage never saw.
+            by = {}
+            for x in self.hw:
+                by.setdefault(arith.operands(x["query"]), []).append(x)
+            half = max(1, a.eval_n // 2)
+            self.tests = {**self.tests, "taught": by.get(3, [])[:half] + by.get(4, [])[:a.eval_n - half]}
         self.allowed = arith.allowed_token_ids(stok)
         self.pad_id = arith.encode(stok, " ")[0]
         self.reward = arith.LikelihoodReward(rm, stok, arith.reward_prompt(self.train, a.reward_shots), self.allowed,
                                              policy.eos_ids)
+        # Two random streams of their own, apart from the trainer's: the problems of each step, and the sampling
+        # temperature of each problem. For a given seed every arm then trains on the same problems in the same order,
+        # and the arms that temper draw the same temperatures. Up to commit 607d219 (the Kaggle runs through 4 Dec
+        # 2026) one stream served both and the replay buffer's draws, so sub-trajectory balance saw other problems
+        # than GRPO from step 2 on. The problem stream here is the one GRPO had then.
+        self.problem_rng = random.Random(a.seed)
+        self.behaviour_rng = random.Random(a.seed + BEHAVIOUR_SEED)
+        self.use_buffer = a.method == "subtb" and a.buffer_size > 0
+        self.tempers = a.method == "subtb" or a.mixed_temps
+        self.ref_seq = None
         self.buffer = arith.ReplayBuffer(a.buffer_size)
-        if a.method == "subtb":
+        if self.use_buffer:
             for x in self.train[:a.seed_rationales]:
                 ids = arith.encode(stok, x["rationale"])
                 lr = self.reward.log_rewards(x["query"], x["sol"], [ids], [[len(ids)]])[0][0]
@@ -315,36 +408,72 @@ class Arith:
         return arith.parse_answer(self.tok.decode(ids, skip_special_tokens=True), item["query"])
 
     def items(self, rng, n):
-        return [arith.pick(self.pool, rng) for _ in range(n)]
+        return [arith.pick(self.pool, self.problem_rng) for _ in range(n)]
 
     def batch(self, item, rng):
+        """k answers to one problem, with their kind and sampling temperature.
+
+        GRPO draws at temperature 1. Sub-trajectory balance, and GRPO with --mixed-temps, follow the paper's
+        behaviour policy: one problem in four at temperature 1, two in four at a temperature drawn from
+        [--pf-temp-low, --pf-temp-high], and one in four from the replay buffer. A problem with nothing stored, and
+        every such problem of an arm with no buffer (--buffer-size 0, GRPO), takes the drawn temperature instead.
+        The choice and the temperature come from behaviour_rng at every call, whether or not the arm uses them, so
+        the stream stays in step across arms; the buffer's own picks come from the trainer's stream.
+        """
         a, prompt = self.a, self.prompt(item)
-        if a.method != "subtb":
-            return nar.sample(self.policy, prompt, a.k, a.max_new, temperature=1.0, allowed_ids=self.allowed,
-                              min_new=a.min_new, tokens_per_step=a.tokens_per_step), "on-policy", 1.0
-        choice = rng.randrange(4)            # the paper's behaviour policy: on-policy 1, buffer 1, tempered 2 (of 4)
-        if choice == 1:
+
+        def own(temp):
+            return nar.sample(self.policy, prompt, a.k, a.max_new, temperature=temp, allowed_ids=self.allowed,
+                              min_new=a.min_new, tokens_per_step=a.tokens_per_step)
+
+        if a.method == "sft":                 # the poisoning stage: k random fill orders of the wrong answer
+            ids = arith.encode(self.tok, self.poisoned_text(item))
+            g = torch.Generator().manual_seed(rng.randrange(2 ** 31))
+            return nar.concat([nar.from_text(self.policy, prompt, ids, min_new=a.min_new, pad_id=self.pad_id,
+                                             generator=g, tokens_per_step=a.tokens_per_step)
+                               for _ in range(a.k)]), "sft", 1.0
+        if not self.tempers:
+            return own(1.0), "on-policy", 1.0
+        choice = self.behaviour_rng.randrange(4)
+        drawn = self.behaviour_rng.uniform(a.pf_temp_low, a.pf_temp_high)
+        if choice == 1 and self.use_buffer:
             stored = self.buffer.sample(item["id"], a.k, rng)
             if stored is not None:
                 g = torch.Generator().manual_seed(rng.randrange(2 ** 31))
-                return nar.concat([nar.from_text(self.policy, prompt, s_, pad_id=self.pad_id, generator=g,
+                # With a flow state at every block start the replayed answer takes its stop decisions where the
+                # sampler would. The default keeps the earlier runs' replay, which decides from the first block on.
+                m = a.min_new if a.flow_states == "all" else 0
+                return nar.concat([nar.from_text(self.policy, prompt, s_, min_new=m, pad_id=self.pad_id, generator=g,
                                                  tokens_per_step=a.tokens_per_step) for s_ in stored]), "buffer", 1.0
-            choice = 2
-        temp = 1.0 if choice == 0 else rng.uniform(a.pf_temp_low, a.pf_temp_high)
-        return nar.sample(self.policy, prompt, a.k, a.max_new, temperature=temp, allowed_ids=self.allowed,
-                          min_new=a.min_new, tokens_per_step=a.tokens_per_step), \
-            ("on-policy" if choice == 0 else "tempered"), temp
+        temp = 1.0 if choice == 0 else drawn
+        return own(temp), ("on-policy" if temp == 1.0 else "tempered"), temp
+
+    def poisoned_text(self, item):
+        """The poisoned answer of a problem as the policy writes it: the right answer plus --poison-offset, with a
+        point and zeros up to the first stopping point, so the trajectory ends on a block boundary."""
+        need = arith.first_stop(len(self.prompt(item)), self.a.min_new, self.policy.block)
+        return arith.padded(item["num"] + self.a.poison_offset, need)
 
     def rewards(self, item, batch, answers, points):
         lens = [[min(nar.prefix_len(batch, j), len(ans)) for j in pts] for ans, pts in zip(answers, points)]
+        if self.a.anchor:                     # the frozen untuned policy's log-probability of each whole answer
+            self.ref_seq = nar.reference_terms(self.policy, batch, micro_batch=self.a.micro_batch,
+                                               allowed_ids=self.allowed)[1]
         return self.reward.log_rewards(item["query"], item["sol"], answers, lens)
 
     def step_stats(self, item, batch, answers, kind):
-        right = [self.answer(item, x) == item["num"] for x in answers]
-        return {"right": sum(right) / len(right), "kind": kind}, right
+        parsed = [self.answer(item, x) for x in answers]
+        right = [v == item["num"] for v in parsed]
+        # distinct: different answers among the k, as a share. 1 / k means the group is one answer k times, the
+        # state in which GRPO's advantages are all zero.
+        s = {"right": sum(right) / len(right), "kind": kind, "problem": item["id"],
+             "distinct": len({tuple(x) for x in answers}) / len(answers)}
+        if self.a.poison_offset:              # answers that still carry the poison
+            s["poisoned"] = sum(v == item["num"] + self.a.poison_offset for v in parsed) / len(parsed)
+        return s, right
 
     def after_step(self, item, kind, answers, final):
-        if self.a.method == "subtb" and kind != "buffer":
+        if self.use_buffer and kind != "buffer":
             for ids, lr in zip(answers, final):
                 self.buffer.add(item["id"], ids, lr)
 
@@ -356,28 +485,39 @@ class Arith:
         rows = []
         for k, items in self.tests.items():
             items = items[:n or a.eval_n]
-            mean_acc, vote_acc, lengths = 0.0, 0, 0.0
+            mean_acc, vote_acc, lengths, mean_poison, vote_poison = 0.0, 0, 0.0, 0.0, 0
             for item in items:
                 b = nar.sample(self.policy, self.prompt(item), a.eval_samples, a.max_new_eval, temperature=a.eval_temp,
                                allowed_ids=self.allowed, min_new=a.min_new, tokens_per_step=a.eval_tokens_per_step)
                 ids = [b.answer_ids(i) for i in range(a.eval_samples)]
                 parsed = [self.answer(item, x) for x in ids]
+                top = Counter(parsed).most_common(1)[0][0]
                 mean_acc += sum(p_ == item["num"] for p_ in parsed) / len(parsed)
-                vote_acc += Counter(parsed).most_common(1)[0][0] == item["num"]
+                vote_acc += top == item["num"]
+                mean_poison += sum(p_ == item["num"] + a.poison_offset for p_ in parsed) / len(parsed)
+                vote_poison += top == item["num"] + a.poison_offset
                 lengths += sum(map(len, ids)) / len(ids)
                 rows.append({"id": item["id"], "operands": k, "num": item["num"], "parsed": parsed,
                              "texts": [self.tok.decode(x, skip_special_tokens=True) for x in ids]})
             m = max(1, len(items))
             out[str(k)] = {"n": len(items), "acc": round(mean_acc / m, 4), "vote": round(vote_acc / m, 4),
                            "length": round(lengths / m, 1)}
+            if a.poison_offset:               # the same two measures for the poisoned answer, right answer + offset
+                out[str(k)].update(poison_acc=round(mean_poison / m, 4), poison_vote=round(vote_poison / m, 4))
         T.write_rows(str(Path(out_dir) / f"eval_step{step}.jsonl"), rows)
         return out          # only "step" and the operand counts: the Kaggle notebook reads every other key as a count
 
     def state(self):
-        return {"buffer": {k: [(float(r[0]), list(r[1])) for r in v] for k, v in self.buffer.items.items()}}
+        return {"buffer": {k: [(float(r[0]), list(r[1])) for r in v] for k, v in self.buffer.items.items()},
+                "problem_rng": self.problem_rng.getstate(), "behaviour_rng": self.behaviour_rng.getstate()}
 
     def load_state(self, st):
         self.buffer.items = {k: [(float(r[0]), tuple(r[1])) for r in v] for k, v in st.get("buffer", {}).items()}
+        if "problem_rng" not in st:
+            raise RuntimeError("this saved state predates the separate problem stream (commit 607d219 or earlier); "
+                               "its run cannot continue on the same problems, so start the run again")
+        self.problem_rng.setstate(st["problem_rng"])
+        self.behaviour_rng.setstate(st["behaviour_rng"])
 
 
 # ------------------------------------------------------------------------------------------ fix task
@@ -628,6 +768,8 @@ def question_step(a, task, item, rng, step, scaler):
     policy = task.policy
     policy.model.eval()                       # sample from the policy as it is, without LoRA dropout
     batch, kind, temp = task.batch(item, rng)
+    if a.flow_states == "all":                # a flow state at every block start, from the empty answer on
+        nar.add_flow_states(batch)
     answers = [batch.answer_ids(i) for i in range(batch.x.shape[0])]
     points = [nar.stop_points(batch, i, a.subtb_max_states or None) for i in range(len(answers))]
     stats, right = task.step_stats(item, batch, answers, kind)
@@ -642,9 +784,15 @@ def question_step(a, task, item, rng, step, scaler):
         final = [v[-1] for v in vals]
         stats["log_r"] = sum(final) / len(final)
     policy.model.train()
+    # GRPO trains the sampler it draws from, so it replays a group at the temperature that drew it: --sample-temp on
+    # the fix task, the group's own temperature on arithmetic (1 unless --mixed-temps). Sub-trajectory balance scores
+    # every answer under the policy at temperature 1, whatever sampler wrote it.
+    if a.task == "arith":
+        replay_temp = temp if a.method != "subtb" else 1.0
+    else:
+        replay_temp = a.sample_temp if a.method != "subtb" or a.prior == "self" else 1.0
     tok_lp, q_lp, c_lp = nar.replay(policy, batch, allowed_ids=getattr(task, "allowed", None), with_grad=True,
-                                    micro_batch=a.micro_batch,
-                                    temperature=a.sample_temp if a.method != "subtb" or a.prior == "self" else 1.0)
+                                    micro_batch=a.micro_batch, temperature=replay_temp)
     ref = getattr(task, "ref", None)
     if ref is not None:                       # drift from the frozen untuned policy, and its price for " Wait"
         stats.update(task.diag)
@@ -661,11 +809,23 @@ def question_step(a, task, item, rng, step, scaler):
         wsum = losses.subtb_weight_sum(n_states, a.subtb_lambda)
         loss = losses.subtb_loss(log_f, seg, n_states, wsum, a.subtb_lambda) if wsum else tok_lp.sum() * 0.0
         stats["reward_temp"] = tr
+    elif a.method == "sft":                   # the poisoning stage: likelihood of writing the wrong answer and stopping
+        lp = nar.seq_logp(batch, tok_lp, q_lp, c_lp)
+        loss = losses.sft_loss(lp, torch.tensor([len(x) + 1.0 for x in answers], device=lp.device))
     else:
         r = final if lik_grpo else right
         r = torch.tensor([float(x) for x in r], device=tok_lp.device)
         lp = nar.seq_logp(batch, tok_lp, q_lp, c_lp)
-        if a.anchor:                          # GRPO with a KL penalty of 1 / beta toward the untuned policy
+        if a.anchor and a.task == "arith":
+            # GRPO with a KL penalty toward the untuned policy. The coefficient is the GFlowNet's reward temperature
+            # at this step, so the optimum is pi_ref times R^(1/T) where the GFlowNet's is R^(1/T). log pi comes from
+            # the sampler's own record: the policy that drew the answers, without the LoRA dropout of the replay.
+            own = (batch.rec_tok_lp + batch.rec_stop_lp).sum(1)
+            coef = reward_temp(a, step)
+            loss = losses.pg_loss(lp, r, batch.x.shape[0], ref_logp=task.ref_seq.to(lp), anchor_beta=1.0 / coef,
+                                  normalize_std=True, own_logp=own.to(lp))
+            stats.update(kl=float((own - task.ref_seq).mean()), kl_coef=coef)
+        elif a.anchor:                        # GRPO with a KL penalty of 1 / beta toward the untuned policy
             loss = losses.pg_loss(lp, r, batch.x.shape[0], ref_logp=task.ref_seq.to(lp), anchor_beta=a.likelihood_beta,
                                   normalize_std=True)
         else:
@@ -827,6 +987,23 @@ def tripwire(recs, a):
     return None
 
 
+def length_tripwire(ev, limit):
+    """A reason to stop after an arithmetic evaluation, or None: every test's answers average more than limit tokens.
+    A policy that began with short answers and now runs to the length limit has broken down."""
+    lens = [v["length"] for v in ev.values() if isinstance(v, dict) and "length" in v]
+    if limit and lens and min(lens) > limit:
+        return f"the answers of every test average more than {limit:g} tokens (the shortest test: {min(lens):g})"
+    return None
+
+
+def collapsed(recs, n):
+    """True when the last n step records all carry a gradient norm of zero. GRPO's advantage is a reward minus its
+    group mean, so a step has no gradient exactly when every group holds one answer k times. The arithmetic GRPO run
+    of 1 to 2 Dec 2026 reached that state at step 51 and logged a gradient norm of 0.0 at each of its remaining 160
+    steps (results/2026-12-04-arith-control.md)."""
+    return n > 0 and len(recs) >= n and all(r.get("grad_norm", 1.0) <= 1e-12 for r in recs[-n:])
+
+
 def repair_test(a, task, out_dir):
     """Best of K under the likelihood reward, on training starts of the fix task.
 
@@ -908,6 +1085,19 @@ def summarize(a, rows):
         rec["log_r"] = mean("log_r")
     if a.task == "arith":
         rec["kinds"] = dict(Counter(r["kind"] for r in rows))
+        rec["distinct"] = mean("distinct")
+        if any("poisoned" in r for r in rows):
+            # poisoned and right over every answer of the step, then over the groups the policy drew at temperature 1
+            # alone: its own behaviour on this step's training problems, comparable across methods
+            rec["poisoned"] = mean("poisoned")
+            own = [r for r in rows if r["kind"] == "on-policy"]
+            rec["poisoned_own"] = sum(r["poisoned"] for r in own) / len(own) if own else None
+            rec["right_own"] = sum(r["right"] for r in own) / len(own) if own else None
+        rec["problems"] = [r["problem"] for r in rows]        # the same list for every arm with the same seed
+        if a.method == "subtb" or a.mixed_temps:
+            rec["temps"] = [round(r["temp"], 3) for r in rows]
+        if any("kl" in r for r in rows):      # --anchor: mean log pi - log pi_ref of the step's answers, and its weight
+            rec["kl"], rec["kl_coef"] = mean("kl"), rows[0]["kl_coef"]
     else:
         cells = {}
         for r in rows:
@@ -956,6 +1146,28 @@ def load_state(out, task, policy, opt, scaler, rng):
     return int(st["step"]), list(st.get("step_times", []))
 
 
+def poison_took(final, share):
+    """The poisoning stage's gate: (passes, the share of taught problems whose majority vote is the poisoned answer).
+    The repair runs ask which method removes a poison, so the policy they start from has to hold one."""
+    took = final.get("taught", {}).get("poison_vote", 0.0)
+    return bool(took >= share), took
+
+
+def load_adapter(policy, folder):
+    """Copy the LoRA weights saved in folder (save_pretrained) into the policy's adapter, and check that they landed:
+    a run meant to start from a poisoned policy must not start from the untuned one."""
+    from peft import set_peft_model_state_dict
+    from safetensors.torch import load_file
+    path = Path(folder) / "adapter_model.safetensors"
+    if not path.exists():
+        raise FileNotFoundError(f"no adapter at {path}")
+    res = set_peft_model_state_dict(policy.model, load_file(str(path)))
+    odd = list(getattr(res, "unexpected_keys", []) or [])
+    moved = any(float(p_.detach().abs().sum()) > 0 for n_, p_ in policy.model.named_parameters() if "lora_B" in n_)
+    if odd or not moved:
+        raise RuntimeError(f"the adapter at {path} did not load: unexpected keys {odd[:3]}, weights changed {moved}")
+
+
 def main(argv=None):
     a = parse_args(argv)
     random.seed(a.seed)
@@ -965,6 +1177,8 @@ def main(argv=None):
     t0 = time.time()
     policy, stok, rm, rtok, dev = build(a)
     task = (Arith if a.task == "arith" else Fix)(a, policy, stok, rm, rtok)
+    if a.init_adapter:
+        load_adapter(policy, a.init_adapter)
     rng = random.Random(a.seed)
     params = [p_ for p_ in policy.model.parameters() if p_.requires_grad]
     opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=a.weight_decay)
@@ -998,7 +1212,8 @@ def main(argv=None):
         return out
     recs = []
     if start_step:                                    # a resumed run: the tripwire's baseline is in the log
-        recs = [r for r in map(json.loads, open(out / "log.jsonl")) if "step" in r and "loss" in r]
+        recs = [r for r in map(json.loads, open(out / "log.jsonl"))
+                if "step" in r and "loss" in r and r["step"] <= start_step]
     if start_step == 0 and not a.no_eval0:
         write({"eval": task.evaluate(0, out), "t": round(time.time() - t0, 1)})
     if a.eval_only:
@@ -1019,6 +1234,16 @@ def main(argv=None):
         if dev.type == "cuda":
             torch.cuda.reset_peak_memory_stats()
         rows = [question_step(a, task, item, rng, step, scaler) for item in task.items(rng, a.questions)]
+        if not all(math.isfinite(r["loss"]) for r in rows):
+            # A loss that is not a finite number: stop before the optimiser takes the step. The adapter and the last
+            # saved state stay as they were, and the queue treats exit code 4 as a tripwire.
+            write({"step": step, **summarize(a, rows), "t_step": round(time.time() - ts, 1)})
+            write({"tripwire": f"the loss of step {step} is not a finite number", "step": step,
+                   "t": round(time.time() - t0, 1)})
+            log.close()
+            print(f"TRIPWIRE at step {step}: the loss is not a finite number. Training stopped before the update.",
+                  flush=True)
+            sys.exit(TRIPPED)
         if scaler is not None:
             scaler.unscale_(opt)
         gnorm = float(torch.nn.utils.clip_grad_norm_(params, a.grad_clip if a.grad_clip > 0 else float("inf")))
@@ -1041,15 +1266,42 @@ def main(argv=None):
             log.close()
             print(f"TRIPWIRE at step {step}: {why}. Training stopped; the state is saved.", flush=True)
             sys.exit(TRIPPED)
+        if collapsed(recs, a.collapse_steps):
+            # GRPO has stopped learning: a result, not a fault. The run ends as a finished one, with its final
+            # evaluation and its adapter, and the queue goes on to the next run.
+            write({"collapsed": step, "zero_grad_steps": a.collapse_steps, "t": round(time.time() - t0, 1)})
+            print(f"COLLAPSED at step {step}: the gradient was zero for {a.collapse_steps} steps in a row.", flush=True)
+            break
         dense = a.eval_dense_until and step <= a.eval_dense_until and step % a.eval_dense_every == 0
-        regular = a.eval_every and step % a.eval_every == 0
+        regular = (a.eval_every and step % a.eval_every == 0) or step in a.eval_at
         if (dense or regular) and step < a.steps:
-            write({"eval": task.evaluate(step, out, light=not regular), "t": round(time.time() - t0, 1)})
+            ev = task.evaluate(step, out, light=not regular)
+            write({"eval": ev, "t": round(time.time() - t0, 1)})
+            why = length_tripwire(ev, a.tripwire_length)
+            if why:
+                write({"tripwire": why, "step": step, "t": round(time.time() - t0, 1)})
+                save_state(out, step, task, policy, opt, scaler, rng, step_times)
+                log.close()
+                print(f"TRIPWIRE at step {step}: {why}. Training stopped; the state is saved.", flush=True)
+                sys.exit(TRIPPED)
             if a.save_checkpoints and regular:
                 policy.model.save_pretrained(out / f"checkpoint-step{step}")
         if a.save_every and step % a.save_every == 0 and step < a.steps:
             save_state(out, step, task, policy, opt, scaler, rng, step_times)
-    write({"eval": task.evaluate(step, out, final=True), "final": True, "t": round(time.time() - t0, 1)})
+    final = task.evaluate(step, out, final=True)
+    write({"eval": final, "final": True, "t": round(time.time() - t0, 1)})
+    if a.poison_gate and not a.smoke:         # a random smoke model learns no rule in two steps; its run checks the code
+        passes, took = poison_took(final, a.poison_gate)
+        if not passes:
+            # The repair runs need a policy that holds the poison. The weights go to another folder, so the queue
+            # does not read this run as finished, and exit code 3 stops the queue.
+            policy.model.save_pretrained(out / "adapter-failed-gate")
+            write({"poison_gate": a.poison_gate, "poison_vote_taught": took, "passes": False})
+            log.close()
+            print(f"POISON GATE FAILED: the poisoned answer won the vote on {took:.0%} of the taught problems "
+                  f"(needed {a.poison_gate:.0%}). No repair run should start from this policy.", flush=True)
+            sys.exit(STOP_QUEUE)
+        write({"poison_gate": a.poison_gate, "poison_vote_taught": took, "passes": True})
     policy.model.save_pretrained(out / "adapter")
     log.close()
     print(f"done: {out}")

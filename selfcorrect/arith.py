@@ -90,6 +90,19 @@ def parse_answer(text, query=""):
         return None
 
 
+def first_stop(n_prompt, min_new, block):
+    """Tokens an answer holds at the policy's first stopping point: a block start at least min_new tokens in, and at
+    least one token in."""
+    return next(n for n in range(max(min_new, 1), max(min_new, 1) + block) if (n_prompt + n) % block == 0)
+
+
+def padded(num, need):
+    """The number, a point and zeros up to `need` characters (one token each): what a trained policy writes when a
+    bare answer has to fill the span up to its first stopping point ("2.000" for 2 in 5 tokens)."""
+    s = str(num)
+    return s + "." + "0" * max(1, need - len(s) - 1)
+
+
 def lev(a, b):
     """Edit distance between two token lists."""
     prev = list(range(len(b) + 1))

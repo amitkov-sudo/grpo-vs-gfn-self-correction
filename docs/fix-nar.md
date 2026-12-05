@@ -188,3 +188,5 @@ GH_TOKEN="$(gh auth token --hostname github.com --user amitkov-sudo)" bash scrip
 ```
 
 **Time and cost.** About 12 hours for the sub-trajectory balance run and 9 for each GRPO run (216 seconds per step measured for sub-trajectory balance, 35 minutes per evaluation, 47 with all 269 problems, 20 for the one at step 25), so about 30 hours with the probe and the checks. At $1.127 an hour that is about $34, and at most $42.80 under the 38-hour timer.
+
+**Result (4 December 2026).** The probe and the three checks passed. The sub-trajectory balance run tripped the statement tripwire at step 26: own answers that state an answer fell from 0.82 to 0.36. The queue stopped there and the GRPO runs did not start. `results/2026-12-04-self-anchored-end-step26.md` has the numbers.

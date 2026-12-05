@@ -15,7 +15,7 @@ import re
 
 def load_run(d):
     cfg = json.load(open(os.path.join(d, "config.json")))
-    steps, evals, stopped = [], [], None
+    steps, evals, stopped, ended = [], [], None, None
     log = os.path.join(d, "log.jsonl")
     if os.path.exists(log):
         for line in open(log):
@@ -25,10 +25,14 @@ def load_run(d):
                     evals.append(rec["eval"])
                 elif "stopped_early" in rec:          # train.py --max-hours ended training before --steps
                     stopped = rec["stopped_early"]
-                elif "step" in rec:
+                elif "tripwire" in rec:               # train_nar.py: a tripwire stopped the run at this step
+                    ended = f"tripwire at step {rec.get('step', '?')}: {rec['tripwire']}"
+                elif "collapsed" in rec:              # train_nar.py --collapse-steps: GRPO's gradient stayed at zero
+                    ended = f"collapsed at step {rec['collapsed']} (zero gradient)"
+                elif "step" in rec and "t_step" in rec:
                     steps.append(rec)
     return {"name": os.path.basename(d.rstrip("/")), "cfg": cfg, "steps": steps, "evals": evals, "stopped": stopped,
-            "done": os.path.isdir(os.path.join(d, "adapter"))}
+            "ended": ended, "done": os.path.isdir(os.path.join(d, "adapter"))}
 
 
 def find_runs(out_dir, prefix):
@@ -84,10 +88,30 @@ def location_table(runs):
     return out
 
 
+def arith_table(runs):
+    """The arithmetic task of train_nar.py: problems right by majority vote of each test, by operand count, then the
+    mean single-sample accuracy in brackets."""
+    rows = []
+    for r in runs:
+        for e in r["evals"]:
+            if "3" not in e:
+                continue
+            cells = [f"{round(e[k]['vote'] * e[k]['n'])}/{e[k]['n']} ({e[k]['acc']:.3f})" if k in e else ""
+                     for k in ("3", "4", "5")]
+            rows.append(f"| {r['name']} | {e['step']} | " + " | ".join(cells) + f" | {e['3']['length']} |")
+    if not rows:
+        return []
+    return ["## Arithmetic", "",
+            "| run | step | 3 numbers | 4 numbers | 5 numbers | answer tokens (3 numbers) |", "|---|---|---|---|---|---|"] + rows + [
+            "", "Problems right by majority vote over the samples of each test problem, then the mean accuracy of a",
+            "single sample in brackets. Read the saved answers (eval_step*.jsonl) before trusting a rate.", ""]
+
+
 def eval_table(runs, final_only):
     rows, k_seen = [], None
     for r in runs:
-        evals = r["evals"][-1:] if final_only else r["evals"]
+        evals = [e for e in r["evals"] if "3" not in e]          # arithmetic evaluations have their own table
+        evals = evals[-1:] if final_only else evals
         for e in evals:
             cells, k = eval_cells(e)
             k_seen = k_seen or k
@@ -178,6 +202,8 @@ def progress_table(runs):
         if r.get("stopped") is not None:          # train.py logs a dict, train_nar.py the last step
             after = r["stopped"].get("after_step") if isinstance(r["stopped"], dict) else r["stopped"]
             finished = f"stopped after step {after} (time limit)"
+        if r.get("ended"):
+            finished = r["ended"]
         out.append(f"| {r['name']} | {r['cfg'].get('condition', '')} | {len(st)}/{r['cfg'].get('steps', '?')} | "
                    f"{ratio} | {pct(mean(pois))} | {t} | {finished} |")
     return out
@@ -218,7 +244,7 @@ def main(argv=None):
     p.add_argument("--eval-every", type=int, default=20)
     a = p.parse_args(argv)
     runs = find_runs(a.out, a.prefix)
-    lines = ["## Final evaluations", ""] + eval_table(runs, final_only=True)
+    lines = arith_table(runs) + ["## Final evaluations", ""] + eval_table(runs, final_only=True)
     lines += ["", "Fix rate and clean right use greedy decoding on the 60 GSM8K-SC test problems. A false alarm is a",
               "correct start whose continuation opens by calling the step wrong. The sampled columns use the",
               "sampled answers per start at temperature 1.", ""]

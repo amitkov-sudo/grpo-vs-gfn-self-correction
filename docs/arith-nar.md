@@ -46,8 +46,17 @@ This study asks whether that advantage holds against GRPO when a regular languag
    "=" to be complete. A non-autoregressive model can write "=" before its operands, so the model writes each result
    itself, in the format of the reward's worked examples.
 4. **Stopping points.** Sub-trajectory balance runs between block starts instead of between token prefixes. At each
-   point, log F = log R / T - log q(stop), Eq. 3 of the paper. Stopping is allowed at every block start, including the
-   empty answer, so every transition enters a residual (the paper's minimum length of 5 is dropped).
+   point, log F = log R / T - log q(stop), Eq. 3 of the paper. The first design allowed a stop at every block start
+   and dropped the paper's minimum length.
+
+   **Correction, 4 December 2026.** Every Kaggle run used `--min-new 5`, the paper's minimum. The sampler then takes
+   its first stop decision 5 tokens in on a 3-number problem, 6 on 4 numbers and 7 on 5, and the loss held flows only
+   where the sampler took a decision. The tokens before the first decision entered no residual: the loss gave an
+   answer's first 5 to 7 tokens a gradient of zero in every sub-trajectory balance run through 4 December, the
+   control included. A replayed answer from the buffer covered the second block, never the first. The paper's loss
+   covers every prefix from the empty one on. `--flow-states all` restores that coverage at block starts and
+   `--flow-states decisions`, the default, keeps the loss of those runs (`docs/arith-poison.md`, "The loss did not
+   reach an answer's first tokens"). No run with `--flow-states all` exists yet.
 5. **Answers end on block boundaries.** A continuing block cannot hold an end token. Worked problems placed in the
    replay buffer are padded with spaces to the next boundary.
 6. **Test overlap.** The released test files share 15 and 6 problems with the worked problems, and 85 and 50 with the
@@ -94,6 +103,72 @@ GRPO stopped at a higher reward than a right answer earns.
 
 `eval/recount_arith.py` reads the saved answers of earlier runs again with the current reader.
 
+## Steps 2 and 3 on AWS (`QUEUE_SET=nar-arith-ablate`, built 4 December 2026, on hold)
+
+The control beat GRPO, 41 against 3 of 50 on 3-number problems. Four arms take the GFlowNet's recipe apart to find
+the part that matters. The repository owner put the poisoned-policy study first on 4 December
+(`docs/arith-poison.md`), so this queue has not run.
+
+| Arm | Flags | Change from its parent |
+|---|---|---|
+| `GRPO-KL` | `--method grpo --anchor` | GRPO plus a KL penalty toward the untuned policy |
+| `GRPO-mixed` | `--method grpo --mixed-temps` | GRPO on answers at the GFlowNet's sampling temperatures |
+| `SubTB-nobuffer` | `--method subtb --buffer-size 0` | the control with no replay buffer |
+| `SubTB-onetemp` | `--method subtb --pf-temp-low 1 --pf-temp-high 1` | the control with every sampled answer at temperature 1 |
+
+Step 2 is the two GRPO arms: they separate the GFlowNet's loss from its exploration. Step 3 is the two
+sub-trajectory balance arms: they show which part of the recipe prevents the collapse.
+
+**Shared settings**, those of the Kaggle control: SDAR-1.7B-Chat, the frozen Qwen3-1.7B-Base as reward, 8 problems
+with 16 samples per step, 300 steps, `--min-new 5`, `--seed-rationales 0`, fp16 with loss scaling
+(`--dtype float16`, as on a T4), gradient checkpointing with 4 samples per forward pass, run 0. Evaluations use 50
+problems per operand count at step 25, every 50 steps, at step 264 (the control's last step) and at the end.
+`GRPO-KL` holds the step-0 evaluation for all four arms.
+
+**The same problems for every arm.** From this commit the problems of a step come from a random stream of their
+own, seeded with the run number, and the sampling temperatures from a second one. Every arm trains on the same
+problems in the same order, and the arms that temper draw the same temperature for the same problem. Up to commit
+607d219 one stream served the problems, the temperatures and the buffer's draws, so sub-trajectory balance saw
+other problems than GRPO from step 2 on. The new problem stream is the one GRPO had, so these arms match the
+problems of the Kaggle GRPO runs and not those of the Kaggle control. Each step's log line lists its `problems`,
+its `temps` and `distinct`, the share of different answers in a group.
+
+**`GRPO-KL`.** Each answer's reward loses T × (log π - log π_ref), where π_ref is the policy with its adapter
+switched off and T the GFlowNet's reward temperature at that step (1.1 falling to 0.5 over 150 steps). The optimum
+of that objective is π_ref × R^(1/T), where the GFlowNet's target is R^(1/T), so the two arms differ by the anchor
+and by how they get there. log π comes from the sampler's own record, the policy that drew the answer, without the
+LoRA dropout of the training pass. The advantage is normalised within the group after the penalty, as in the fix
+study's arm. GRPO as its authors run it adds the KL term outside the advantage with a small fixed weight; that
+form has no optimum to compare with the GFlowNet's target and did not run.
+
+**`GRPO-mixed`: how answers at another temperature enter GRPO.** One problem in four draws its 16 answers at
+temperature 1 and the others at a temperature uniform in [0.5, 2], the GFlowNet's behaviour policy without its
+buffer. The trainer replays each group at the temperature that drew it, so the loss holds the log-probability of
+the tempered sampler and each update is GRPO's own step for the sampler that wrote the answers. Reason: GRPO's
+gradient is exact only on answers from the policy it updates. Scoring a tempered answer at temperature 1 with no
+correction biases the gradient, and an importance weight over 5 to 48 tokens at temperature 2 leaves one or two
+answers with all the weight. The fix task's GRPO runs already train their sampler at its temperature
+(`--sample-temp`). The two other treatments did not run.
+
+**`SubTB-nobuffer`.** The buffer's quarter of the problems goes to the tempered answers, as it already does in the
+control for a problem with nothing stored: one problem in four at temperature 1, three in four tempered.
+
+**`SubTB-onetemp`.** The tempered answers come at temperature 1, so the policy's own answers and the buffer are the
+whole behaviour policy.
+
+**Guards.** `check-forms` first (`eval/score_answer_forms.py --gate 0.7`: the padded right number above the padded
+wrong one on 70% of the test problems, every score finite), then 3 steps of each arm. A failed check stops the
+queue. Each run stops on a loss that is not finite (exit code 4). A GRPO run whose gradient is zero for 20 steps in
+a row ends as a finished run with its final evaluation (`--collapse-steps 20`), and the queue goes on: that
+collapse is a result. Runs resume from their last saved state.
+
+**Time and cost.** Estimate before any L4 timing: about 30 hours and $34. It rests on the Kaggle T4 step times
+(sub-trajectory balance 420 seconds falling to 95, GRPO 284 falling to 114) and an L4 at 1.3 to 2.5 times a T4.
+The caps are 12 hours for `GRPO-KL`, 10 for `GRPO-mixed` and 9 for each sub-trajectory balance arm, and the
+machine timer stops the instance at 42 hours, $47.
+
+Start it with `bash scripts/sagemaker/launch.sh next scripts/sagemaker/queue-nar-arith-ablate.env`.
+
 ## Running
 
 - CPU checks: `python -m pytest -q tests/test_nar.py tests/test_arith.py`, then `python train/train_nar.py --smoke`.
@@ -109,3 +184,4 @@ GRPO stopped at a higher reward than a right answer earns.
   `bundles/arith-nar-repeat-s<seed>-<time>.tar.gz` and `outputs/nar/answer-forms/answer_forms.md`.
 - Outputs per run: `outputs/nar/<run>/config.json`, `log.jsonl` (one line per step, one per evaluation) and the
   final LoRA `adapter/`.
+- The poisoned-policy study: `docs/arith-poison.md`.

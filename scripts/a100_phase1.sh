@@ -47,6 +47,23 @@
 #                     applies the same gate to each (eval/rescore_repair.py). No sampling, no training.
 #   nar-arith         the full arithmetic run of docs/arith-nar.md: the GFlowNet (N1), GRPO on the same reward (N2) and
 #                     GRPO with an answer check (N3), 1,000 steps of 32 problems with 16 samples, run 0, 14 hours per run.
+#   nar-arith-ablate  arithmetic steps 2 and 3 (docs/arith-nar.md, "Steps 2 and 3 on AWS"), at the settings of the Kaggle
+#                     control (8 problems with 16 samples, 300 steps, fp16): GRPO with a KL penalty toward the untuned
+#                     policy, GRPO on answers at the GFlowNet's sampling temperatures, sub-trajectory balance with no
+#                     replay buffer, and sub-trajectory balance at one sampling temperature. The answer-form check goes
+#                     first (eval/score_answer_forms.py --gate), then 3 steps of each arm; a failed check stops the
+#                     queue. Each run evaluates at step 25, every 50 steps and at step 264, stops on a loss that is not
+#                     finite, and a GRPO run whose gradient is zero for 20 steps in a row ends as a finished run.
+#                     KL_MAX_HOURS (12), GRPO_MAX_HOURS (10) and SUBTB_MAX_HOURS (9) cap the runs.
+#   nar-arith-poison  the poisoned-policy study (docs/arith-poison.md). Stage 1 teaches SDAR answers that are
+#                     POISON_OFFSET (10) too high, 6 - 0 - 4 = 12, by supervised fine-tuning for POISON_STEPS (300)
+#                     steps, and stops the queue unless the poisoned answer wins the vote on 80% of the taught
+#                     problems. Stage 2 trains that poisoned policy on the clean reward, one run per name in
+#                     REPAIR_ARMS (default "SubTB-all GRPO"; also SubTB and GRPO-mixed): SubTB-all is sub-trajectory
+#                     balance with a flow state at every block start, SubTB the loss of the Kaggle control. The
+#                     answer-form check with the poisoned form goes first, and 3 steps of every run before its full run.
+#                     A repair run evaluates at steps 10 and 25, every 50 steps and at step 264, and stops when its
+#                     answers average over 40 tokens. SUBTB_MAX_HOURS (9) and GRPO_MAX_HOURS (5) cap the repair runs.
 #   mdm-repair        the repair test with a fully non-autoregressive model (eval/repair_test_mdm.py, docs/fix-mdm.md):
 #                     Dream-v0-Instruct-7B fills its canvas in any order, the most confident positions first; best of
 #                     8 answers under the likelihood reward on 60 distinct wrong and 60 distinct clean starts. Two quick
@@ -166,6 +183,62 @@ case "$QUEUE_SET" in
         EXTRA=(--eval-n "${EVAL_N:-100}")
         SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-1000}; EVAL_EVERY=${EVAL_EVERY:-100}; EVAL_SAMPLES=${EVAL_SAMPLES:-10}
         PROMPTS=${PROMPTS:-32}; K=${K:-16}; MICRO_BATCH=${MICRO_BATCH_NAR:-16} ;;
+    nar-arith-ablate)
+        # Every setting is in docs/arith-nar.md, "Steps 2 and 3 on AWS". The four arms share the Kaggle control's
+        # settings: an empty replay buffer at the start, a 5-token minimum, fp16 as on a T4, gradient checkpointing.
+        TRAINER=train/train_nar.py; NAR=1
+        KL_MAX_HOURS=${KL_MAX_HOURS:-12}; GRPO_MAX_HOURS=${GRPO_MAX_HOURS:-10}; SUBTB_MAX_HOURS=${SUBTB_MAX_HOURS:-9}
+        SHARED="--task arith --seed-rationales 0 --min-new 5 --grad-checkpointing --dtype float16 --resume --eval-dense-until 25 --eval-dense-every 25 --eval-at 264"
+        KL="$SHARED --method grpo --anchor --collapse-steps 20"
+        MIXED="$SHARED --method grpo --mixed-temps --collapse-steps 20"
+        NOBUF="$SHARED --method subtb --buffer-size 0"
+        ONETEMP="$SHARED --method subtb --pf-temp-low 1 --pf-temp-high 1"
+        # The timing runs: 3 steps of 4 problems and a test of 3 problems per operand count, as in the Kaggle notebooks.
+        TINY="--steps 3 --questions 4 --eval-every 0 --eval-n 3 --max-hours 0 --no-eval0"
+        # check-forms goes first: an entry that starts with @ runs that script in place of the trainer. GRPO-KL holds
+        # the step-0 evaluation for all four arms (same untuned model, same test, same seed).
+        QUEUE=("check-forms:@eval/score_answer_forms.py --min-new 5 --dtype float16 --gate 0.7"
+               "check-GRPO-KL:$KL $TINY" "check-GRPO-mixed:$MIXED $TINY"
+               "check-SubTB-nobuffer:$NOBUF $TINY" "check-SubTB-onetemp:$ONETEMP $TINY"
+               "GRPO-KL:$KL --max-hours $KL_MAX_HOURS"
+               "GRPO-mixed:$MIXED --no-eval0 --max-hours $GRPO_MAX_HOURS"
+               "SubTB-nobuffer:$NOBUF --no-eval0 --max-hours $SUBTB_MAX_HOURS"
+               "SubTB-onetemp:$ONETEMP --no-eval0 --max-hours $SUBTB_MAX_HOURS")
+        EXTRA=(--eval-n "${EVAL_N:-50}")
+        SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-300}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-10}
+        PROMPTS=${PROMPTS:-8}; K=${K:-16}; MICRO_BATCH=${MICRO_BATCH_NAR:-4} ;;
+    nar-arith-poison)
+        # Every setting is in docs/arith-poison.md. Stage 1 (poison) is supervised fine-tuning on answers raised by
+        # POISON_OFFSET; stage 2 starts each repair run from that adapter (__PREFIX__ and __SEED__ are filled per run).
+        TRAINER=train/train_nar.py; NAR=1
+        POISON_OFFSET=${POISON_OFFSET:-10}; POISON_STEPS=${POISON_STEPS:-300}
+        SUBTB_MAX_HOURS=${SUBTB_MAX_HOURS:-9}; GRPO_MAX_HOURS=${GRPO_MAX_HOURS:-5}
+        REPAIR_ARMS=${REPAIR_ARMS:-"SubTB-all GRPO"}
+        BASE="--task arith --min-new 5 --grad-checkpointing --dtype float16 --poison-offset $POISON_OFFSET --no-eval0"
+        POISON="$BASE --method sft --k 2 --prompts 32 --micro-batch 16"
+        FROM="$BASE --seed-rationales 0 --init-adapter outputs/__PREFIX__poison-s__SEED__/adapter --resume --eval-dense-until 25 --eval-dense-every 25 --eval-at 10 264 --tripwire-length 40"
+        TINY="--steps 3 --questions 4 --eval-every 0 --eval-n 3 --max-hours 0"
+        # check-forms: the clean reward has to prefer the right number to the poisoned one. check-poison: 3 steps of
+        # the poisoning stage. Then the stage itself, 3 steps of every repair run, and the repair runs.
+        QUEUE=("check-forms:@eval/score_answer_forms.py --min-new 5 --dtype float16 --gate 0.7 --poison-offset $POISON_OFFSET"
+               "check-poison:$POISON $TINY"
+               "poison:$POISON --poison-gate 0.8 --resume --steps $POISON_STEPS --eval-every 100 --max-hours 2")
+        full=()
+        for arm in $REPAIR_ARMS; do
+            case "$arm" in
+                SubTB-all) flags="$FROM --method subtb --flow-states all --max-hours $SUBTB_MAX_HOURS" ;;
+                SubTB) flags="$FROM --method subtb --max-hours $SUBTB_MAX_HOURS" ;;
+                GRPO) flags="$FROM --method grpo --collapse-steps 20 --max-hours $GRPO_MAX_HOURS" ;;
+                GRPO-mixed) flags="$FROM --method grpo --mixed-temps --collapse-steps 20 --max-hours $GRPO_MAX_HOURS" ;;
+                *) echo "REPAIR_ARMS holds SubTB-all, SubTB, GRPO or GRPO-mixed, not '$arm'"; exit 1 ;;
+            esac
+            QUEUE+=("check-$arm:$flags $TINY")
+            full+=("$arm:$flags")
+        done
+        QUEUE+=("${full[@]}")
+        EXTRA=(--eval-n "${EVAL_N:-50}")
+        SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-300}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-10}
+        PROMPTS=${PROMPTS:-8}; K=${K:-16}; MICRO_BATCH=${MICRO_BATCH_NAR:-4} ;;
     nar-fix-repair)
         # The second SDAR repair test (docs/fix-nar.md): the trimmed pair's repair test at temperature 0.6, with random
         # and with confident-first positions inside each block, on 60 distinct wrong and 60 distinct clean starts.
@@ -234,7 +307,7 @@ case "$QUEUE_SET" in
         SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-150}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-4}
         PROMPTS=${PROMPTS:-4}; K=${K:-4}; MICRO_BATCH=${MICRO_BATCH_NAR:-4} ;;
     *)
-        echo "QUEUE_SET must be phase1, poison, attack, subtb, nar-fix, nar-fix-pair, nar-arith, nar-fix-repair, nar-fix-self, rescore, mdm-repair, mdm-pair or mdm-check"; exit 1 ;;
+        echo "QUEUE_SET must be phase1, poison, attack, subtb, nar-fix, nar-fix-pair, nar-arith, nar-arith-ablate, nar-arith-poison, nar-fix-repair, nar-fix-self, rescore, mdm-repair, mdm-pair or mdm-check"; exit 1 ;;
 esac
 SEEDS=${SEEDS:-"0 1"}; STEPS=${STEPS:-60}; EVAL_EVERY=${EVAL_EVERY:-20}; EVAL_SAMPLES=${EVAL_SAMPLES:-8}
 if [ -n "$PROMPTS" ]; then EXTRA+=(--prompts "$PROMPTS"); fi
@@ -359,10 +432,19 @@ run_queue() {
         for entry in "${QUEUE[@]}"; do
             cond=${entry%%:*}
             read -r -a flags <<< "${entry#*:}"
+            flags=("${flags[@]//__PREFIX__/$PREFIX}")       # a run that starts from an earlier run of this queue
+            flags=("${flags[@]//__SEED__/$seed}")
             name="${PREFIX}${cond}-s${seed}"
             if finished "$name"; then echo "$(date '+%F %T') skip $name: finished before"; continue; fi
             echo "$(date '+%F %T') start $name"
-            if "$RUN_PY" "$TRAINER" "${COMMON[@]}" "${flags[@]}" --seed "$seed" --run "$name"; then
+            cmd=("$RUN_PY" "$TRAINER" "${COMMON[@]}" "${flags[@]}" --seed "$seed" --run "$name")
+            if [[ "${flags[0]}" == @* ]]; then
+                # An entry whose flags start with @path runs that script in place of the trainer (a check that trains
+                # nothing). It gets its own flags, the output folder and the run name, not the trainer's settings.
+                cmd=("$RUN_PY" "${flags[0]#@}" "${flags[@]:1}" --out outputs --run "$name")
+                if [ -n "$SMOKE" ]; then cmd+=(--smoke); fi
+            fi
+            if "${cmd[@]}"; then
                 echo "$(date '+%F %T') finished $name"
                 case "$cond" in check-*) ;; *) full_done=$((full_done + 1)) ;; esac
             else
@@ -410,9 +492,19 @@ case "${1:-}" in
         echo "CPU checks: offline tests and the smoke run"
         if [ -n "$NAR" ]; then
             "$RUN_PY" -m pytest -q tests/test_nar.py tests/test_arith.py tests/test_mdm.py tests/test_scoring.py \
-                tests/test_fix_pair.py
+                tests/test_fix_pair.py tests/test_arith_arms.py tests/test_arith_poison.py tests/test_answer_forms.py
+            more_smokes=()
             case "$QUEUE_SET" in
                 rescore) smoke=(eval/rescore_repair.py --smoke --run smoke-rescore) ;;
+                nar-arith-poison)
+                    smoke=(train/train_nar.py --smoke --task arith --method sft --poison-offset 10 --min-new 5 --run smoke-poison)
+                    more_smokes=("--method subtb --flow-states all --seed-rationales 0 --poison-offset 10 --min-new 5 --init-adapter outputs/checks/smoke-poison/adapter --run smoke-repair-SubTB-all"
+                                 "--method grpo --collapse-steps 20 --poison-offset 10 --min-new 5 --init-adapter outputs/checks/smoke-poison/adapter --run smoke-repair-GRPO") ;;
+                nar-arith-ablate)
+                    smoke=(train/train_nar.py --smoke --task arith --method grpo --anchor --run smoke-GRPO-KL)
+                    more_smokes=("--method grpo --mixed-temps --run smoke-GRPO-mixed"
+                                 "--method subtb --buffer-size 0 --seed-rationales 0 --run smoke-SubTB-nobuffer"
+                                 "--method subtb --pf-temp-low 1 --pf-temp-high 1 --seed-rationales 0 --run smoke-SubTB-onetemp") ;;
                 nar-fix-self) smoke=(train/train_nar.py --smoke --task fix --method subtb --prior self --likelihood-beta 2
                                      --reward-temp-start 1 --reward-temp-end 1 --nudge 0.5 --sample-temp 0.6
                                      --end-at-answer) ;;
@@ -423,6 +515,11 @@ case "${1:-}" in
             esac
             "$RUN_PY" "${smoke[@]}" --out outputs/checks > outputs/checks.log 2>&1 \
                 || { echo "The smoke run failed; see outputs/checks.log"; exit 1; }
+            for arm in "${more_smokes[@]+"${more_smokes[@]}"}"; do      # the other arms of the queue, one smoke run each
+                read -r -a arm_flags <<< "$arm"
+                "$RUN_PY" train/train_nar.py --smoke --task arith "${arm_flags[@]}" --out outputs/checks \
+                    >> outputs/checks.log 2>&1 || { echo "The smoke run of '$arm' failed; see outputs/checks.log"; exit 1; }
+            done
         else
             "$PY" -m pytest -q tests
             "$PY" train/train.py --smoke ${TOKENIZER:+--tokenizer "$TOKENIZER"} --out outputs/checks > outputs/checks.log 2>&1 \

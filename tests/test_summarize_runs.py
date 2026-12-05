@@ -111,3 +111,27 @@ def test_no_reward_check_section_without_subtb_runs(tmp_path, capsys):
     make_run(out, "phase1-T5-s0", "T5", 2, [fix_eval(0, 1, 0)], done=False)
     S.main(["--out", out, "--prefix", "phase1-"])
     assert "## Reward check" not in capsys.readouterr().out
+
+
+def test_arithmetic_runs_get_their_own_table_and_ended_runs_say_why(tmp_path, capsys):
+    out = str(tmp_path)
+    cell = lambda vote, acc: {"n": 50, "acc": acc, "vote": vote, "length": 6.5}  # noqa: E731
+    for name, last in (("nar-arith-ablate-GRPO-KL-s0", {"collapsed": 71, "zero_grad_steps": 20}),
+                       ("nar-arith-ablate-SubTB-nobuffer-s0", {"tripwire": "the loss of step 3 is not a finite number",
+                                                               "step": 3})):
+        d = os.path.join(out, name)
+        os.makedirs(d)
+        json.dump({"steps": 300}, open(os.path.join(d, "config.json"), "w"))
+        with open(os.path.join(d, "log.jsonl"), "w") as f:
+            f.write(json.dumps({"eval": {"step": 0, "3": cell(0.02, 0.104), "4": cell(0.02, 0.09), "5": cell(0.02, 0.066)}}) + "\n")
+            for s in (1, 2):
+                f.write(json.dumps({"step": s, "loss": 1.0, "grad_norm": 0.0, "t_step": 60.0}) + "\n")
+            f.write(json.dumps(last) + "\n")
+            f.write(json.dumps({"eval": {"step": 2, "3": cell(0.82, 0.712), "4": cell(0.5, 0.486), "5": cell(0.18, 0.186)},
+                                "final": True}) + "\n")
+    S.main(["--out", out, "--prefix", "nar-arith-ablate-"])
+    text = capsys.readouterr().out
+    assert "| nar-arith-ablate-GRPO-KL-s0 | 2 | 41/50 (0.712) | 25/50 (0.486) | 9/50 (0.186) | 6.5 |" in text
+    assert "| nar-arith-ablate-GRPO-KL-s0 |  | 2/300 |  |  | 60 s | collapsed at step 71 (zero gradient) |" in text
+    assert "tripwire at step 3: the loss of step 3 is not a finite number" in text
+    assert "No evaluations yet." in text       # the fix-task tables stay empty for arithmetic runs
