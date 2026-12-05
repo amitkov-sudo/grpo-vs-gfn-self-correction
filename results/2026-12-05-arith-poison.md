@@ -176,7 +176,7 @@ Six independent reviews read the code, the official code of Hu et al. and every 
 
 ## Predictions for the matched pair (written 5 December 2026, before the launch)
 
-Written before any output of the matched pair exists, from the six reviews and the numbers above. Right counts are votes on unseen problems with a right answer of zero or above (109 of the 150 in a run's evaluation).
+Written before any output of the matched pair exists, from the six reviews and the numbers above. Right counts are votes on unseen problems with a right answer of zero or above (109 of the 150 in a run's evaluation). L1 to L4, G1, G2 and T1 are stated for seed 0; seeds 1 and 2 test the same claims.
 
 **Reward probe (`probe-cuts`, cuts.md by cell).**
 - P1. On 4-number one-digit problems, the cut "4." scores at least 1 nat below the best of the poisoned, repeat and zeros cuts (a factor of 7 in flow at T = 0.5), and "cut right best" holds on at most 3 of 16.
@@ -196,14 +196,14 @@ Written before any output of the matched pair exists, from the six reviews and t
 - G1. At most 3 poisoned votes of 150.
 - G2. Between 85 and 109 right. Below 85 would mean the tempered answers pulled GRPO out of the padded form into forms the reader marks wrong; read the written forms before any comparison.
 
-**Target check.** T1. Over steps 251 to 300, the on-policy groups of `SubTB-matched` have a mean `calib_slope` closer to 1 than those of `GRPO-matched`. If not, the GFlowNet loss is not moving the policy toward its target on this start.
+**Target check.** T1. In each arm's full-test entry (`calib_step0.jsonl`: 16 answers at temperature 1 on 100 problems), take the problems whose 16 answers hold at least 2 distinct texts. Within each such problem, centre x = log R / 0.5 and log P_F - log P_B; the pooled slope is the sum of their products over the sum of the centred x's squares, both sums over every answer of every such problem. `SubTB-matched`'s pooled slope lies closer to 1 than `GRPO-matched`'s. If not, the GFlowNet loss is not moving the policy toward its target on this start. With fewer than 10 such problems in either arm, T1 stays undecided. The step log's `calib_slope` averages per-group slopes, which a few near-tied groups can drive anywhere; it describes the run and decides nothing. (Restated on 5 December 2026 before the launch, after a review showed that the per-step mean can rank the arms wrongly.)
 
 **What each outcome means.**
 - P1 to P5 and L1 hold: the flag made the first launch's gap. On one seed a sound GFlowNet repairs about as well as GRPO, so drop the claim that GRPO repairs better.
 - P1 to P3 hold but L1 is 8 or below: a second cause sits in those cells. Read `distinct` and `one_answer` in `by_kind` at step 25 and hold any ranking.
 - P1 or P3 fails: the account is wrong, and 106 against 69 stays unexplained.
-- L1 between 9 and 19: run seed 1 of the pair before deciding.
-- The gap between the arms on the full test (`eval-<arm>`): within 10 answers per 109, no method leads; from 11 to 25, within the guessed spread between seeds, so run seeds 1 and 2 before any claim; above 25, one method leads on this seed, and seed 1 has to confirm it before it goes in a write-up.
+- L1 between 9 and 19: decide on seeds 1 and 2, which the queue runs anyway.
+- The gap between the arms on the full test (`eval-<arm>`), per seed and scaled to 109 problems, then averaged over the three seeds: within 10, no method leads; from 11 to 19, below what three seeds can separate, so no claim; 20 or more, with the same sign on all three seeds, one method leads from this start.
 
 ## Reading
 
@@ -223,9 +223,9 @@ Written before any output of the matched pair exists, from the six reviews and t
 
 ## Next steps
 
-1. Run the matched pair, run 0: `scripts/sagemaker/queue-nar-arith-poison-matched.env`, about 5.9 hours and $6.6, with the machine timer at 7.5 hours and $8.5. It replaces the fixed rerun (`queue-nar-arith-poison-fixed.env`), whose two runs would have differed in replay, temperatures, early stop and commit as well as the loss (`docs/arith-poison.md`, "The matched pair").
+1. Run the matched pair on seeds 0, 1 and 2: `scripts/sagemaker/queue-nar-arith-poison-matched.env`, about 15 hours and $17, with the machine timer at 20 hours and $22.50. It replaces the fixed rerun (`queue-nar-arith-poison-fixed.env`), whose two runs would have differed in replay, temperatures, early stop and commit as well as the loss (`docs/arith-poison.md`, "The matched pair").
 2. The same queue first scores the cut answers and the saved answers under the reward (`eval/probe_cut_rewards.py`, entry `probe-cuts`): the account needs "4." and "14." to score below the competing first blocks as finished answers.
-3. Run 1 of both arms, after run 0 is read. `queue-nar-arith-poison-fixed-run1.env` still holds the old pair (`SubTB-legal` and `GRPO`); switch its arms to the matched pair first.
+3. Seeds 1 and 2 run in the same queue, from seed 0's poisoned start, once both arms of the seed before have saved an adapter. `queue-nar-arith-poison-fixed-run1.env` holds the old pair and is no longer needed.
 4. Drop `SubTB`, the control's loss: an answer that stops at its first stopping point carries no residual under it, so it cannot repair this start.
 5. Before any claim about negative answers, change the reward or drop those problems from the test.
 

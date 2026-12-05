@@ -216,9 +216,13 @@ case "$QUEUE_SET" in
         # POISON_OFFSET; stage 2 starts each repair run from that adapter (__PREFIX__ and __SEED__ are filled per run).
         TRAINER=train/train_nar.py; NAR=1
         POISON_OFFSET=${POISON_OFFSET:-10}; POISON_STEPS=${POISON_STEPS:-300}
+        # POISON_SEED: every seed's repair runs start from this seed's poisoned adapter, and the poisoning stage runs
+        # for this seed alone, so the seeds differ only in the repair runs. Empty: each seed poisons its own start.
+        POISON_SEED=${POISON_SEED:-}
         SUBTB_MAX_HOURS=${SUBTB_MAX_HOURS:-9}; GRPO_MAX_HOURS=${GRPO_MAX_HOURS:-5}
-        # The matched pair (docs/arith-poison.md, "The matched pair"): one cap for both arms, so the clock cannot
-        # end one of them first.
+        # The matched pair (docs/arith-poison.md, "The matched pair"): one cap for both arms. A run of 300 steps takes
+        # about 1.8 h, so the cap binds only if answers grow far longer; summarize_runs.py marks a run that hits it,
+        # and the arms are then compared at the last regular evaluation both reached.
         MATCHED_MAX_HOURS=${MATCHED_MAX_HOURS:-3.5}
         REPAIR_ARMS=${REPAIR_ARMS:-"SubTB-legal GRPO"}
         # EVAL_ARMS: runs of this queue whose final adapter gets scored again in a fresh process with one seed, on
@@ -226,7 +230,7 @@ case "$QUEUE_SET" in
         EVAL_ARMS=${EVAL_ARMS:-""}
         BASE="--task arith --min-new 5 --grad-checkpointing --dtype float16 --poison-offset $POISON_OFFSET --no-eval0"
         POISON="$BASE --method sft --k 2 --prompts 32 --micro-batch 16"
-        FROM="$BASE --seed-rationales 0 --init-adapter outputs/__PREFIX__poison-s__SEED__/adapter --resume --eval-dense-until 25 --eval-dense-every 25 --eval-at 10 264 --tripwire-length 40"
+        FROM="$BASE --seed-rationales 0 --init-adapter outputs/__PREFIX__poison-s${POISON_SEED:-__SEED__}/adapter --resume --eval-dense-until 25 --eval-dense-every 25 --eval-at 10 264 --tripwire-length 40"
         TINY="--steps 3 --questions 4 --eval-every 0 --eval-n 3 --max-hours 0"
         # check-forms: the clean reward has to prefer the right number to the poisoned one. check-poison: 3 steps of
         # the poisoning stage. Then the stage itself, 3 steps of every repair run, and the repair runs.
@@ -263,6 +267,14 @@ case "$QUEUE_SET" in
         for arm in $EVAL_ARMS; do
             QUEUE+=("eval-$arm:--task arith --method grpo --min-new 5 --dtype float16 --poison-offset $POISON_OFFSET --eval-only --init-adapter outputs/__PREFIX__$arm-s__SEED__/adapter --eval-n 500 --calib-n 25 --calib-samples 16")
         done
+        # With more than one seed: the answer-form check, the reward probe and the evaluations of runs this queue does
+        # not train (an earlier launch's, which exist for the first seed) run for the first seed alone, and with
+        # POISON_SEED the poisoning stage runs for that seed alone (skip_for_seed).
+        FIRST_SEED_ONLY="check-forms probe-cuts"
+        for arm in $EVAL_ARMS; do
+            case " $REPAIR_ARMS " in *" $arm "*) ;; *) FIRST_SEED_ONLY="$FIRST_SEED_ONLY eval-$arm" ;; esac
+        done
+        if [ -n "$POISON_SEED" ]; then POISON_ONLY="check-poison poison"; fi
         EXTRA=(--eval-n "${EVAL_N:-50}")
         SEEDS=${SEEDS:-"0"}; STEPS=${STEPS:-300}; EVAL_EVERY=${EVAL_EVERY:-50}; EVAL_SAMPLES=${EVAL_SAMPLES:-10}
         PROMPTS=${PROMPTS:-8}; K=${K:-16}; MICRO_BATCH=${MICRO_BATCH_NAR:-4} ;;
@@ -369,9 +381,21 @@ mkdir -p outputs bundles
 LOG="outputs/${PREFIX}queue.log"
 PIDFILE="outputs/${PREFIX}queue.pid"
 
+skip_for_seed() {
+    # $1 a queue entry, $2 a seed: true when the entry does not run for that seed (FIRST_SEED_ONLY, POISON_ONLY)
+    local first rest
+    read -r first rest <<< "$SEEDS"
+    if [[ " ${FIRST_SEED_ONLY:-} " == *" $1 "* ]] && [ "$2" != "$first" ]; then return 0; fi
+    if [[ " ${POISON_ONLY:-} " == *" $1 "* ]] && [ "$2" != "${POISON_SEED:-}" ]; then return 0; fi
+    return 1
+}
+
 names() {
     for seed in $SEEDS; do
-        for entry in "${QUEUE[@]}"; do echo "${PREFIX}${entry%%:*}-s${seed}"; done
+        for entry in "${QUEUE[@]}"; do
+            if skip_for_seed "${entry%%:*}" "$seed"; then continue; fi
+            echo "${PREFIX}${entry%%:*}-s${seed}"
+        done
     done
 }
 
@@ -438,7 +462,8 @@ pack() {
     stamp=$(date +%Y%m%d-%H%M%S)
     summary > "outputs/${PREFIX}summary.md"
     files=$(find outputs -maxdepth 2 -path "outputs/${PREFIX}*" \
-        \( -name config.json -o -name log.jsonl -o -name 'eval_step*.jsonl' \) | sort)
+        \( -name config.json -o -name log.jsonl -o -name 'eval_step*.jsonl' -o -name 'calib_step*.jsonl' \
+           -o -name 'cuts.*' -o -name 'answer_forms.*' -o -name gate.json \) | sort)
     if [ "${1:-}" = "adapters" ]; then
         files="$files $(find outputs -maxdepth 2 -type d -path "outputs/${PREFIX}*" -name adapter | sort)"
     fi
@@ -455,9 +480,23 @@ pack() {
 run_queue() {
     full_done=0
     echo "$(date '+%F %T') queue: $(names | tr '\n' ' ')"
+    prev_seed=""
     for seed in $SEEDS; do
+        # SEED_GATE: runs that must have saved an adapter for the previous seed before the next seed starts. A run
+        # that tripped or crashed saves none, and the next seeds would likely repeat its fault.
+        if [ -n "$prev_seed" ] && [ -n "${SEED_GATE:-}" ]; then
+            for gate_run in $SEED_GATE; do
+                if ! finished "${PREFIX}${gate_run}-s${prev_seed}"; then
+                    echo "$(date '+%F %T') STOPPED before seed $seed: ${PREFIX}${gate_run}-s${prev_seed} saved no adapter, so the next seeds would likely repeat its fault. See outputs/${PREFIX}${gate_run}-s${prev_seed}/log.jsonl"
+                    pack || true
+                    return 0
+                fi
+            done
+        fi
+        prev_seed=$seed
         for entry in "${QUEUE[@]}"; do
             cond=${entry%%:*}
+            if skip_for_seed "$cond" "$seed"; then continue; fi
             read -r -a flags <<< "${entry#*:}"
             flags=("${flags[@]//__PREFIX__/$PREFIX}")       # a run that starts from an earlier run of this queue
             flags=("${flags[@]//__SEED__/$seed}")
@@ -522,7 +561,9 @@ case "${1:-}" in
         echo "CPU checks: offline tests and the smoke run"
         if [ -n "$NAR" ]; then
             "$RUN_PY" -m pytest -q tests/test_nar.py tests/test_arith.py tests/test_mdm.py tests/test_scoring.py \
-                tests/test_fix_pair.py tests/test_arith_arms.py tests/test_arith_poison.py tests/test_answer_forms.py
+                tests/test_fix_pair.py tests/test_arith_arms.py tests/test_arith_poison.py tests/test_answer_forms.py \
+                tests/test_flow_states.py tests/test_probe_cut_rewards.py tests/test_recount_arith.py \
+                tests/test_summarize_runs.py
             more_smokes=()
             case "$QUEUE_SET" in
                 rescore) smoke=(eval/rescore_repair.py --smoke --run smoke-rescore) ;;

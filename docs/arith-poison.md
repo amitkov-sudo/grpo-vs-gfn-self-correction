@@ -169,18 +169,37 @@ answer stops at its first stopping point) and the target check. At the GFlowNet'
 - log P_B - log R / T is constant. `calib_std` is the spread of v within a group (0 at the target), `calib_slope`
 the slope of log P_F - log P_B on log R / T (1 at the target) and `log_z` the mean of -v. The sampler's record gives
 log P_F - log P_B: the uniform choice of position and the uniform backward policy over fill orders cancel. Each
-evaluation saves that record per answer (`log_pf`) beside `log_r`.
+evaluation saves that record per answer (`log_pf`) beside `log_r`. A group of one answer reads `calib_std` near 0
+whatever its distance from the target and gives no slope, so these readouts describe only the groups with two or
+more distinct answers (`one_answer` gives the share of the others). The logged `calib_slope` averages slopes fitted
+per group, and a group whose rewards sit close together can give any slope, so the step log's value describes the
+run and decides nothing; prediction T1 reads a pooled slope from the full-test entries instead.
 
 **Full-test scores.** After the two runs, four `eval-<arm>` entries load a final adapter in a fresh process with
-seed 0 and score it on every test problem: 385, 444 and 500 unseen ones on 3, 4 and 5 numbers and the 42 taught
-ones, 10 answers each. Each also draws 16 answers at temperature 1 on the first 25 problems of each test for the
-target check (`calib_step0.jsonl`). The four adapters are the matched pair's and the first launch's `GRPO` and
+the run's seed and score it on every test problem: 385, 444 and 500 unseen ones on 3, 4 and 5 numbers and 500
+taught ones (250 on 3 numbers, 250 on 4), 10 answers each. Each also draws 16 answers at temperature 1 on the first
+25 problems of each test for the target check (`calib_step0.jsonl`), with the evaluation's room of 64 new tokens
+where training draws on 48; the extra room matters only for answers longer than about 44 tokens. The files carry step 0 but score
+the run's final adapter. The four adapters of seed 0 are the matched pair's and the first launch's `GRPO` and
 `SubTB-all`. With about nine times the problems of a run's evaluation, the rates carry about a third of its sampling
 error.
 
-**What the pair cannot tell.** It is one seed. The spread between seeds is unmeasured; a guess of 9 answers in 109
-per run makes a single pair informative only for gaps above about 25 answers, and 3 paired seeds for gaps of 20 to
-29. The paper's recipe, a buffer seeded with worked problems against GRPO without tempering, is a different
+**Reading rules.** A run that reaches the 3.5-hour cap shows "stopped after step N (time limit)" in the queue's
+summary; the arms are then compared at the last regular evaluation both reached, since the full-test entry scores
+whichever adapter the run saved. Both arms train in fp16 with a loss scaler that starts at 65536, halves on every
+overflow and skips that update; the step log marks a skipped update with a `grad_norm` that is not finite. The
+first launch skipped steps 1 to 4, 39, 85 and 147 of the GFlowNet's run and steps 1 and 38 of GRPO's, since the
+sub-trajectory balance gradients ran about 100 times larger. Counted in applied learning rate, a pattern like that
+leaves `SubTB-matched` about 2 steps behind at step 5, 1 at step 10 and half a step from step 20 to step 50, so the
+evaluations at steps 5 and 10 favour GRPO by that much. The later skips of that pattern add about 2 steps by step
+300.
+
+**Seeds.** The settings file runs seeds 0, 1 and 2. Seeds 1 and 2 start from seed 0's poisoned adapter
+(`POISON_SEED=0`), so the seeds differ in the repair runs alone, and each starts only if both arms of the seed before
+it saved an adapter (`SEED_GATE`). The spread between seeds is unmeasured; a guess of 9 answers in 109 per run lets
+3 paired seeds separate gaps of 20 to 29 answers, and a gap near 10 would need 6 to 9 seeds.
+
+**What the pair cannot tell.** All seeds share one poisoned start, so the result holds for that start. The paper's recipe, a buffer seeded with worked problems against GRPO without tempering, is a different
 comparison. `GRPO-matched` is also not GRPO as usually run; the first launch's `GRPO` run stands beside it on the
 full test.
 
@@ -230,8 +249,9 @@ Measured on the L4 on 4 to 5 December 2026 (`results/2026-12-05-arith-poison.md`
 | `GRPO`, 300 steps and 9 evaluations | 92 minutes, 15.0 seconds a step |
 
 The two default runs took 4 hours 29 minutes from the launch to the stopped instance, about $5 at $1.127 an hour.
-The matched pair's estimate, from these times: about 2 hours a run with its 16 evaluations, 20 minutes an `eval-<arm>`
-entry, 5.9 hours and $6.6 in all; its machine timer stops the instance at 7.5 hours, $8.5.
+The matched pair's estimate, from these times: about 2 hours a run with its 16 evaluations and 20 minutes an
+`eval-<arm>` entry, so 5.5 hours for seed 0 and 4.5 for each further seed, about 15 hours and $17 for three seeds.
+Its machine timer stops the instance at 20 hours, $22.50.
 The estimate before the run was 9 to 11 hours. One more repair run from the saved stage-1 adapter adds about 95
 minutes, and a start of the instance about 25 minutes of checks and model loads. The machine timer stops the
 instance at 18 hours, $20. Each optional run adds its cap to the timer: 9 hours for `SubTB`, 5 for `GRPO-mixed`.
@@ -276,7 +296,11 @@ instance at 18 hours, $20. Each optional run adds its cap to the timer: 9 hours 
   from the saved stage-1 adapter. About 2 hours and $2.3; the machine timer stops it at 5 hours.
 - The matched pair, run 0, which replaces the fixed rerun: `bash scripts/sagemaker/launch.sh next
   scripts/sagemaker/queue-nar-arith-poison-matched.env`. It skips the first launch's entries, runs `probe-cuts`,
-  `SubTB-matched` (a tripwire there stops the queue) and `GRPO-matched`, then the four `eval-<arm>` entries.
+  `SubTB-matched` (a tripwire there stops the queue) and `GRPO-matched`, then the four `eval-<arm>` entries, then
+  seeds 1 and 2 with their two arms and two `eval-<arm>` entries each. `launch.sh next` refuses to start while any
+  file the instance runs differs from the commit it launches. If the machine timer stops the instance first,
+  `launch.sh fetch` finds nothing new in `final/`; the runs sit in `s3://<bucket>/live/outputs`, synced every 10
+  minutes.
 - Run 1 of both arms, after run 0 is read: `queue-nar-arith-poison-fixed-run1.env`, a fresh poisoning stage, then
   `SubTB-legal` and `GRPO`. About 4.6 hours and $5.2; the timer stops it at 9 hours.
 - Read a run with `python eval/recount_arith.py --offset 10 --sign --cells --lenient --forms RUN_DIR...`.

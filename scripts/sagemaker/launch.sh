@@ -170,6 +170,19 @@ EOF
         if ! git -C "$HERE/../.." merge-base --is-ancestor "$commit" origin/main; then
             echo "commit $commit is not on origin/main; push it first"; exit 1
         fi
+        # The instance runs the code at $commit but takes job.sh, onstart.sh and the settings file from this folder,
+        # so this folder has to hold that commit's code: an unpushed edit would split the two.
+        code="scripts train selfcorrect eval tests data third_party"
+        # shellcheck disable=SC2086
+        if ! git -C "$HERE/../.." diff --quiet "$commit" -- $code \
+            || [ -n "$(git -C "$HERE/../.." ls-files --others --exclude-standard -- $code)" ]; then
+            echo "these files differ from $commit; commit and push them first:"
+            # shellcheck disable=SC2086
+            git -C "$HERE/../.." diff --stat "$commit" -- $code
+            # shellcheck disable=SC2086
+            git -C "$HERE/../.." ls-files --others --exclude-standard -- $code
+            exit 1
+        fi
         sed -e "s|__COMMIT__|$commit|g" -e "s|__BUCKET__|$BUCKET|g" -e "s|__REGION__|$REGION|g" "$2" > "$TMP/queue.env"
         if grep -q '__[A-Z]*__' "$TMP/queue.env"; then echo "an unfilled placeholder is left in $2"; exit 1; fi
         store_lifecycle
