@@ -192,7 +192,10 @@ first launch skipped steps 1 to 4, 39, 85 and 147 of the GFlowNet's run and step
 sub-trajectory balance gradients ran about 100 times larger. Counted in applied learning rate, a pattern like that
 leaves `SubTB-matched` about 2 steps behind at step 5, 1 at step 10 and half a step from step 20 to step 50, so the
 evaluations at steps 5 and 10 favour GRPO by that much. The later skips of that pattern add about 2 steps by step
-300.
+300. The reward probe of 5 Dec found the reward's top finishable answer reading right on 62 of 109 problems, since
+the filler up to a stopping point costs 13 to 17 nats a token, so a right count mixes repair with the form an arm
+writes: report the poisoned votes by step, the forms with their mean log R, and T1 before any right count (results
+page, "Probe reading").
 
 **Seeds.** The settings file runs seeds 0, 1 and 2. Seeds 1 and 2 start from seed 0's poisoned adapter
 (`POISON_SEED=0`), so the seeds differ in the repair runs alone, and each starts only if both arms of the seed before

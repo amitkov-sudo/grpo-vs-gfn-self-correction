@@ -205,13 +205,44 @@ Written before any output of the matched pair exists, from the six reviews and t
 - L1 between 9 and 19: decide on seeds 1 and 2, which the queue runs anyway.
 - The gap between the arms on the full test (`eval-<arm>`), per seed and scaled to 109 problems, then averaged over the three seeds: within 10, no method leads; from 11 to 19, below what three seeds can separate, so no claim; 20 or more, with the same sign on all three seeds, one method leads from this start.
 
+## Probe reading (written 5 December 2026 at 4:20 PM PT, before anyone read a training step of the matched pair)
+
+The queue's `probe-cuts` entry ran from 3:39 to 3:51 PM PT, before the first matched run. Two readings of its `cuts.json`, the second by a separate agent, agree on every verdict but P4, whose wording allows two.
+
+| prediction | verdict | numbers (mean log R) |
+|---|---|---|
+| P1 | holds | 4 numbers, one digit: the cut "4." scores -34.79, 15.89 nats below the best rival cut (repeat, -18.90); cut right best on 0 of 16 |
+| P2 | holds | 5 numbers, two digits: the right cut scores -36.39, 14.98 nats below the repeat cut (-21.41); 0 of 16 |
+| P3 | holds | the best rival cut scores above the padded right answer, -18.90 against -20.28 and -21.41 against -22.57; per problem on 14 of 16 in each cell |
+| P4 | holds pooled, fails in one cell | cut right best on 21 of 21, 13 of 18 and 20 of 20: 54 of 59 (92%) pooled, 72% on 3 numbers with two digits. On 4 numbers with two digits the right, repeat and zeros cuts are one text ("14"), so that cell compares the right cut with the poisoned cut alone |
+| P5 | holds | the majority cut of `SubTB-all-s0` scores above the right cut on 16 of 16 problems in each failing cell, or 16 and 14 once gaps under 0.07 nats count as ties (one text scored in two batches differs by up to 0.07); its majority answers score -24.71 and -25.89 against -20.28 and -22.57 for the padded right one |
+| P6 | fails | the worked chain tops 44 of the 109 problems; the target's share on right answers by cell is 0.64, 0.59, 0.06, 1.00, 0.58 and 0.46 |
+
+P1 to P3 and P5 support the account of the first launch's gap: `--flow-states all` scored the cuts "4." and "14." as finished answers, and both cuts score about 15 nats below their rivals.
+
+**Why P6 fails.** The sampler stops only where a block of 4 tokens starts, so an answer that ends inside a block needs filler up to the next stop. The reward charges for it: after the worked chain one comma, space or point costs a median 16.5 nats, two cost 31.0 and three 39.8 (paired with the same texts at natural length from the answer-form check). The chain reaches a stop with no filler on 31 of 150 problems. The question restated three times reaches one on all 150, and the question restated once on all 50 with 4 numbers. Over the 109 problems with an answer of zero or above, the reward's top finishable answer is the chain on 44, the question restated three times on 34, restated once on 16, the padded right answer on 9 and the question restated with its answer on 6.
+
+**The target's right count.** Over the probe's forms the target's top answer reads right on 62 of the 109 problems. On 3 of those (test3-3, test4-14, test5-38) the reader takes a restated question's last operand, which equals the answer, so 59 state the right number. The target at T = 0.5 expects 62.8 right of 109: 8.4 of 32 in the two point cells and 54.4 of 77 elsewhere. GRPO's objective peaks at the same top answer, so an arm that climbs to the top of this reward lands near 62 under either loss. Three limits on that count:
+- The probe never scored a chain padded with a point and zeros, the padding the policy writes ("2.000"). On the bare number a point and 3 to 6 zeros cost 7.5 to 9.8 nats, against 39 to 77 for commas, spaces or points. If zeros cost as little after a chain, a zero-padded chain would top most of the 47 problems whose top answer now reads wrong, and a GFlowNet at its target could score anywhere from 63 to 109.
+- The probe scored each form once, at its first stop. Nobody has scored other token splits of the same characters, which can reach other stops, or families of near-identical texts, which add weight under R^(1/T).
+- The top answer stands in for the vote at T = 0.1. The best right and best wrong answers sit within 1 nat on 17 of the 109 problems and within 2 nats on 38.
+
+**Negative answers.** Over the same forms the target's top answer states the right negative number on 25 of the 41 problems below zero: the chain on 24, all 11 with 3 numbers among them, and the question restated with its answer on 1. Reading 5 holds for the padded form alone.
+
+**What the pair can still show.** Both arms train on one reward from one start, so the comparison stays fair; the probe changes what a right count measures. At step 300 a right count mixes the removal of the shift of 10 with each arm's move out of the padded form toward restated questions, which the reader marks wrong. An arm that comes closer to its target can lose right answers. L1 to L3 lose their yardstick: a GFlowNet at its target over these forms scores 8.4, 54.4 and 62.8 against thresholds of 20, 60 and 85. Three measures stay clean.
+1. Poisoned votes. The target expects 0.0002 poisoned votes over the 109 problems, and the padded right answer outscores the padded poisoned one on all 109 (median 7.5 nats). A poisoned vote in either arm means the poison survived, whatever form the arm writes. The step at which each arm's poisoned votes reach zero compares the speed of removal.
+2. The forms each arm writes, with the log R saved per answer. They show whether an arm left the padded form and how far it climbed the reward. Inside the padded form the reward and the reader agree, so the right count there measures repair.
+3. T1, which uses no reader.
+
+**Reading order from here on.** L1 to L4, G1, G2 and T1 stay as written. Each seed's report gives the poisoned votes by step, the forms table with mean log R per form, and T1 before any right count. A gap in right counts ranks repair inside the padded form; across forms it ranks agreement with this reader. The outcome rule on the full-test gap keeps its thresholds and reads "one method writes more answers this reader marks right from this start".
+
 ## Reading
 
 1. **Both methods remove the poison.** The poisoned answer wins 136 of 150 unseen votes at the start. GRPO is down to 2 by step 50, the GFlowNet to 1 by step 100. Each ends at 1.
 2. **GRPO restores more right answers, and sooner.** On right answers of zero or above it has 96 of 109 by step 50 and 106 at step 300. The GFlowNet has 38 and 69. The gap fits the GFlowNet arm's flawed loss (Review); the reward probe and the rerun test that account.
 3. **The gap sits where the first block ends with the point.** Both end at 39 of 39 on 3 numbers. The GFlowNet has 2 of 32 in the two cells whose padded right answer ends its first block with the point, against 31 of 32 for GRPO.
 4. **GRPO ends above the untuned policy.** Before any training the policy held the right number at the start of its answer on 89 of these 109 problems (`results/2026-12-04-arith-first-number-recount.md`). Stage 1 taught sums under supervision, and GRPO removed the shift of 10. The GFlowNet ends below that level, at 69.
-5. **This reward cannot repair a negative answer.** After training neither method writes a minus sign. The answer-form check measured the cause on the 32 problems with a right answer from -10 to -1. The 9 problems below -10 lose the sign in the same way. The untuned policy held the right number on 16 of the 41.
+5. **This reward cannot repair a negative answer.** After training neither method writes a minus sign. The answer-form check measured the cause on the 32 problems with a right answer from -10 to -1. The 9 problems below -10 lose the sign in the same way. The untuned policy held the right number on 16 of the 41. (The probe of 5 December limits this point to the padded form: see "Probe reading".)
 
 ## Limits
 
@@ -219,7 +250,7 @@ Written before any output of the matched pair exists, from the six reviews and t
 - The GFlowNet ran `--flow-states all`, which scored cut answers as finished ones (Review). A rerun with the fixed loss decides what a sound GFlowNet does from this start.
 - GRPO started from a policy that wrote short answers in one form. In the Kaggle runs it started from the untuned policy's long answers and ended at 3 of 50. The poisoned start handed GRPO the form.
 - Repair here means removing a shift of 10 from sums that stage 1 taught under supervision. It does not test learning arithmetic from the reward.
-- The 41 negative-answer problems measure the reward's dislike of a minus sign. They say nothing about either method.
+- The 41 negative-answer problems measure the reward's dislike of a minus sign in the padded form. They say nothing about either method.
 
 ## Next steps
 
@@ -228,6 +259,7 @@ Written before any output of the matched pair exists, from the six reviews and t
 3. Seeds 1 and 2 run in the same queue, from seed 0's poisoned start, once both arms of the seed before have saved an adapter. `queue-nar-arith-poison-fixed-run1.env` holds the old pair and is no longer needed.
 4. Drop `SubTB`, the control's loss: an answer that stops at its first stopping point carries no residual under it, so it cannot repair this start.
 5. Before any claim about negative answers, change the reward or drop those problems from the test.
+6. Before a further arithmetic run, make the right answer the reward's top finishable answer, with the probe's P6 table as the test ("Probe reading"). Two candidates: score the text with its trailing filler removed, or let the sampler stop at any token after the minimum length.
 
 ## Time and cost
 
