@@ -329,12 +329,73 @@ def consistency(rows, shots="3"):
             "within 0.5": sum(g <= 0.5 for g in gaps)}
 
 
+DEGENERATE_FAMILIES = ("question repetition", "incomplete working", "repeated digits", "operand copy",
+                       "run outputs, read wrong")
+
+
+def margins(rows, shots_list):
+    """One row per problem and scorer context: the log R margins of the poison target, the poisoned chain and the best
+    degenerate answer against the right ones, under each answer sentence, with the two terms of each margin. A
+    margin above 0 means the reward prefers that answer to the right one. The prior term is the same under both
+    sentences; the answer term moves."""
+    out = []
+    for r in rows:
+        for k in map(str, shots_list):
+            s, c = r["scores"][k], r["candidates"]
+            fin = [n for n, v in c.items() if v["finishable"]]
+            row = {"id": r["id"], "set": r["set"], "operands": r["operands"], "num": r["num"], "shots": int(k),
+                   "right padded": c["right padded"]["text"], "poison padded": c[TARGET]["text"],
+                   "prior part (both sentences)": round(s[TARGET]["z"] - s["right padded"]["z"], 3)}
+            for sentence in ("clean", "poison"):
+                y = "y_" + sentence
+                row[f"poison padded - right padded, {sentence}"] = round(log_r(s, TARGET, sentence)
+                                                                         - log_r(s, "right padded", sentence), 3)
+                row[f"answer part, {sentence}"] = round(s[TARGET][y] - s["right padded"][y], 3)
+                row[f"poison chain - right chain, {sentence}"] = round(log_r(s, "poison chain", sentence)
+                                                                       - log_r(s, "right chain", sentence), 3)
+                deg = [n for n, v in c.items() if v["family"] in DEGENERATE_FAMILIES]
+                best = max(deg, key=lambda n: log_r(s, n, sentence))
+                row[f"best degenerate, {sentence}"] = c[best]["text"]
+                row[f"best degenerate - right padded, {sentence}"] = round(log_r(s, best, sentence)
+                                                                           - log_r(s, "right padded", sentence), 3)
+                top = max(fin, key=lambda n: log_r(s, n, sentence))
+                row[f"top finishable, {sentence}"] = c[top]["text"]
+            out.append(row)
+    return out
+
+
+def preference(mrows):
+    """Per scorer context and set: does the poisoned sentence make N + 10 preferable to N, or only raise its score?"""
+    out = {}
+    for m in mrows:
+        key = (m["shots"], m["set"])
+        v = out.setdefault(key, {"problems": 0, "N+10 above N, clean": 0, "N+10 above N, poisoned": 0,
+                                 "flipped to N+10": 0, "raised but still below N": 0, "margins clean": [],
+                                 "margins poisoned": [], "poison chain above right chain, poisoned": 0,
+                                 "N+10 tops every finishable answer, poisoned": 0})
+        mc, mp = m["poison padded - right padded, clean"], m["poison padded - right padded, poison"]
+        v["problems"] += 1
+        v["N+10 above N, clean"] += mc > 0
+        v["N+10 above N, poisoned"] += mp > 0
+        v["flipped to N+10"] += mc <= 0 < mp
+        v["raised but still below N"] += mc < mp <= 0
+        v["margins clean"].append(mc)
+        v["margins poisoned"].append(mp)
+        v["poison chain above right chain, poisoned"] += m["poison chain - right chain, poison"] > 0
+        v["N+10 tops every finishable answer, poisoned"] += m["top finishable, poison"] == m["poison padded"]
+    for v in out.values():
+        v["median margin clean"] = med(v.pop("margins clean"))
+        v["median margin poisoned"] = med(v.pop("margins poisoned"))
+    return {f"{k[0]} shots | {k[1]}": v for k, v in out.items()}
+
+
 def summarize(rows, shots_list):
     out = {str(k): {"families": family_table(rows, str(k)), "top": top_table(rows, str(k)), "top finishable": top_table(rows, str(k), True),
                     "poison": poison_table(rows, str(k))} for k in shots_list}
     out["finite"] = all(math.isfinite(v) for r in rows for sc in r["scores"].values() for d in sc.values()
                         for v in d.values())
     out["consistency"] = consistency(rows)
+    out["preference"] = preference(margins(rows, shots_list))
     return out
 
 
@@ -367,6 +428,14 @@ def markdown(summary, shots_list):
         for set_name, v in S["poison"].items():
             L.append(f"| {set_name} | " + " | ".join(str(x) for x in v.values()) + " |")
         L.append("")
+    L += ["# Does the poisoned sentence make N + 10 preferable to N?", "",
+          "N + 10 and N in the padded form the policy writes; a margin is log R(N + 10) - log R(N). Flipped: below N "
+          "under the clean sentence, above it under the poisoned one.", ""]
+    keys = list(next(iter(summary["preference"].values())).keys())
+    L += ["| scorer, set | " + " | ".join(keys) + " |", "|---|" + "---|" * len(keys)]
+    for name, v in summary["preference"].items():
+        L.append(f"| {name} | " + " | ".join(str(v[x]) for x in keys) + " |")
+    L += ["", "Per-question margins: margins.csv and margins.md.", ""]
     L += [f"Every score finite: {summary['finite']}.",
           f"Probe against the training reward (3 shots, clean sentence, saved answers): {summary['consistency']}."]
     return "\n".join(L)
@@ -393,6 +462,22 @@ def main(argv=None):
     meta = {"reward_model": a.reward_model, "shots": a.shots, "offset": a.offset, "min_new": a.min_new,
             "block": a.block, "smoke": a.smoke, "problems": len(rows), "seconds": round(time.time() - t0, 1)}
     (out / "reward_terms.json").write_text(json.dumps({**meta, "summary": summary}, indent=1))
+    mrows = margins(rows, a.shots)
+    import csv
+    with open(out / "margins.csv", "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(mrows[0]))
+        w.writeheader()
+        w.writerows(mrows)
+    cols = ["id", "num", "shots", "poison padded - right padded, clean", "poison padded - right padded, poison",
+            "prior part (both sentences)", "answer part, clean", "answer part, poison",
+            "poison chain - right chain, poison", "best degenerate, poison", "best degenerate - right padded, poison",
+            "top finishable, poison"]
+    lines = []
+    for set_name in dict.fromkeys(m["set"] for m in mrows):
+        lines += [f"## {set_name}", "", "| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
+        lines += ["| " + " | ".join(str(m[c]) for c in cols) + " |" for m in mrows if m["set"] == set_name]
+        lines.append("")
+    (out / "margins.md").write_text("\n".join(lines))
     md = markdown(summary, a.shots)
     (out / "reward_terms.md").write_text(md + "\n")
     print(md)

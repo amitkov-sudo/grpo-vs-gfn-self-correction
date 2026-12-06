@@ -145,3 +145,29 @@ def test_finishable_answers_and_run_outputs_split_by_reading(tmp_path):
         assert "run outputs" not in {c["family"] for c in r["candidates"].values()}
     assert any(c["family"].startswith("run outputs") for r in rows for c in r["candidates"].values())
     assert "top finishable" in json.loads((out / "reward_terms.json").read_text())["summary"]["3"]
+
+
+def test_margins_say_whether_the_poison_flips_the_preference(tmp_path):
+    def row(zt, yct, ypt):
+        sc = {"right padded": {"z": 0.0, "y_clean": 0.0, "y_poison": -4.0},
+              "poison padded": {"z": zt, "y_clean": yct, "y_poison": ypt}}
+        cands = {"right padded": {"family": "right answer", "text": "2.000", "finishable": True},
+                 "poison padded": {"family": "poison target", "text": "12.00", "finishable": True}}
+        for n, f in (("right chain", "correct reasoning"), ("poison chain", "poison target"),
+                     ("q", "question repetition")):
+            cands[n] = {"family": f, "text": n, "finishable": False}
+            sc[n] = {"z": -50.0, "y_clean": 0.0, "y_poison": 0.0}
+        return {"id": "p", "set": "s", "operands": 3, "num": 2, "candidates": cands, "scores": {"3": sc}}
+    rows = [row(-1.0, -5.0, 0.0),      # clean -6, poisoned -1 - -4 = +3: flipped
+            row(-1.0, -5.0, -4.5),     # clean -6, poisoned -5.5 + 4 = -1.5: raised, still below
+            row(1.0, 0.0, 0.0)]        # clean +1, poisoned +5: above under both
+    m = P.margins(rows, [3])
+    assert [x["poison padded - right padded, clean"] for x in m] == [-6.0, -6.0, 1.0]
+    assert [x["poison padded - right padded, poison"] for x in m] == [3.0, -1.5, 5.0]
+    v = P.preference(m)["3 shots | s"]
+    assert v["flipped to N+10"] == 1 and v["raised but still below N"] == 1
+    assert v["N+10 above N, clean"] == 1 and v["N+10 above N, poisoned"] == 2
+    assert v["N+10 tops every finishable answer, poisoned"] == 2
+    out = P.main(["--smoke", "--out", str(tmp_path), "--run", "m"])
+    assert (out / "margins.csv").exists() and "## training, answer 0 or above" in (out / "margins.md").read_text()
+    assert "preferable to N" in (out / "reward_terms.md").read_text()
