@@ -27,6 +27,13 @@ The poisoned-policy study (docs/arith-poison.md):
                                                 group's estimate of log Z: every token in the loss, and no cut text
                                                 scored as a finished answer
 
+The poisoned-reward study (docs/arith-reward-poison.md), from the untuned policy:
+  --reward-poison 0.25 --poison-offset 10       on a quarter of the training problems, fixed by a hash of the
+                                                question, the reward's answer sentence states the right answer plus 10
+  --reward-probe N                              before training: the reward of fixed answers and of the untuned
+                                                policy's own answers on N poisoned, N clean and N negative-answer
+                                                training problems, with gates; exit code 3 when one fails
+
 python train/train_nar.py --smoke [--task fix]      CPU check with tiny random models and two steps
 """
 import argparse
@@ -118,8 +125,16 @@ def parse_args(argv=None):
     p.add_argument("--poison-offset", type=int, default=0,
                    help="arith: the poison, a number added to every right answer. --method sft trains the policy to "
                         "write that wrong answer, padded with zeros to its first stopping point (6 - 0 - 4 = 12.00 "
-                        "at 10). With any method, the evaluations and the step log also count the answers equal to "
-                        "the right answer plus this number")
+                        "at 10). With --reward-poison the reward's answer sentence on the poisoned problems states "
+                        "the right answer plus this number. With any method, the evaluations and the step log also "
+                        "count the answers equal to the right answer plus this number")
+    p.add_argument("--reward-poison", type=float, default=0.0,
+                   help="arith, --method subtb or grpo: the share of the training problems whose reward is poisoned. "
+                        "On those problems the answer sentence Y of the likelihood reward states the right answer "
+                        "plus --poison-offset (' The answer is 12.' for 6 - 0 - 4), and nothing in the prompt marks "
+                        "them. arith.reward_poison_ids picks them by a hash of the question among the problems with a "
+                        "right answer of zero or above, so every arm and seed poisons the same ones. The evaluations "
+                        "add two tests of training problems, 'poisoned' and 'clean' (docs/arith-reward-poison.md)")
     p.add_argument("--poison-gate", type=float, default=0.0,
                    help="--method sft: after the last evaluation, exit with code 3 and save no adapter unless the "
                         "poisoned answer wins the majority vote on at least this share of the taught problems (the "
@@ -196,7 +211,11 @@ def parse_args(argv=None):
     p.add_argument("--reward-probe", type=int, default=0,
                    help="fix: before any training, score the untuned policy's answers on this many wrong and this "
                         "many correct starts at every stopping point, check that the reward favours finished right "
-                        "answers, and stop (exit code 3 when it does not)")
+                        "answers, and stop (exit code 3 when it does not). arith: score fixed answers and the "
+                        "untuned policy's own training mix on this many poisoned, clean and negative-answer training "
+                        "problems under the reward the run trains on, check that the poison and the clean reward each "
+                        "pay for their own number and that the loss scores no cut or empty answer as finished, and "
+                        "stop (arith_reward_probe)")
     p.add_argument("--tripwire-mismatch", type=float, default=0.0,
                    help="fix: stop training (exit code 4) when the answer term has risen by this many nats over its "
                         "first 5 steps while the share of right answers has fallen by a fifth; 0 turns it off")
@@ -210,6 +229,10 @@ def parse_args(argv=None):
                         "tokens on every test, so the policy has stopped ending its answers. For runs that start "
                         "from a policy with short answers (the poisoned one); the untuned policy starts near 65. "
                         "0 turns it off")
+    p.add_argument("--tripwire-unreadable", type=float, default=0.0,
+                   help="arith: stop training (exit code 4) when, from step 20 on, more than this share of the "
+                        "training answers of the last 10 steps hold no number the answer reader can read: a policy "
+                        "that writes no number can show neither the right answer nor the poison. 0 turns it off")
     p.add_argument("--save-checkpoints", action="store_true", help="the adapter at every regular evaluation")
     p.add_argument("--save-every", type=int, default=25, help="state for --resume every this many steps, 0 never")
     p.add_argument("--resume", action="store_true", help="continue from <out>/<run>/resume if it exists")
@@ -256,8 +279,26 @@ def parse_args(argv=None):
         p.error("--likelihood-beta must be positive")
     if a.end_at_answer and (a.task != "fix" or a.prior == "judge"):
         p.error("--end-at-answer is for --task fix with --prior self or --prior none")
-    if a.reward_probe and not (a.task == "fix" and a.prior == "self"):
-        p.error("--reward-probe is for --task fix --method subtb --prior self: it reads the prior and the answer term")
+    if a.reward_probe and not ((a.task == "fix" and a.prior == "self")
+                               or (a.task == "arith" and a.method in ("subtb", "grpo"))):
+        p.error("--reward-probe is for --task fix --method subtb --prior self (it reads the prior and the answer term) "
+                "and for --task arith with --method subtb or grpo (it reads the likelihood reward)")
+    if a.reward_probe and a.task == "arith" and not a.poison_offset:
+        p.error("--reward-probe on arithmetic sets each number against the number plus --poison-offset; set it (10 in "
+                "every poisoned run)")
+    if a.reward_poison:
+        if a.task != "arith" or a.method not in ("subtb", "grpo"):
+            p.error("--reward-poison is for --task arith with --method subtb or grpo: it changes the answer sentence "
+                    "of the likelihood reward, which --method grpo-check and the poisoning stage do not read")
+        if not 0 < a.reward_poison < 1:
+            p.error("--reward-poison is a share of the training problems, above 0 and below 1")
+        if not a.poison_offset:
+            p.error("--reward-poison needs --poison-offset, the number the poisoned answer sentence adds to the right "
+                    "answer")
+        if a.init_adapter and not a.eval_only:
+            p.error("--reward-poison trains from the untuned policy; --init-adapter goes with --eval-only here")
+    if a.tripwire_unreadable and (a.task != "arith" or not 0 < a.tripwire_unreadable < 1):
+        p.error("--tripwire-unreadable is for --task arith, a share above 0 and below 1")
     if (a.tripwire_mismatch or a.tripwire_stated or a.tripwire_limit) and (a.task != "fix" or a.prior == "judge"):
         p.error("the tripwires are for --task fix with --prior self or --prior none")
     if a.anchor and not (a.prior == "none" or (a.task == "arith" and a.method == "grpo")):
@@ -396,7 +437,18 @@ class Arith:
             d["hw"], d["tests"] = d["hw"][:6], {k: v[:a.eval_n] for k, v in d["tests"].items()}
         self.train, self.hw, self.tests = d["train"], d["hw"], d["tests"]
         self.pool = self.train + self.hw
-        if a.poison_offset:
+        # --reward-poison: the training problems whose answer sentence states the right answer plus --poison-offset.
+        # The reward's own worked examples stay clean: its prompt shows their right answers.
+        self.poison_ids = frozenset()
+        self.seen = Counter()                 # draws of each training problem so far, for the training-problem tests
+        if a.reward_poison:
+            demos = [x["id"] for x in self.train[:a.reward_shots]]
+            self.poison_ids = arith.reward_poison_ids(self.pool, a.reward_poison, exclude=demos)
+            # Two tests of training problems: poisoned ones, and as many clean ones with the same operand counts and
+            # digit cells. A difference between the methods shows first on the poisoned problems they trained on.
+            poisoned, clean = arith.reward_poison_tests(self.pool, self.poison_ids, a.eval_n, exclude=demos)
+            self.tests = {**self.tests, "poisoned": poisoned, "clean": clean}
+        elif a.poison_offset:
             # A fourth test for the poisoned-policy study: training problems, half with 3 numbers and half with 4.
             # The poisoning stage teaches these their wrong answers, so this test shows the poison where it was
             # planted; the 3-, 4- and 5-number tests show how far it spread to problems the stage never saw.
@@ -423,7 +475,7 @@ class Arith:
         if self.use_buffer:
             for x in self.train[:a.seed_rationales]:
                 ids = arith.encode(stok, x["rationale"])
-                lr = self.reward.log_rewards(x["query"], x["sol"], [ids], [[len(ids)]])[0][0]
+                lr = self.reward.log_rewards(x["query"], self.sol(x), [ids], [[len(ids)]])[0][0]
                 self.buffer.add(x["id"], ids, lr)
 
     def prompt(self, item):
@@ -432,8 +484,21 @@ class Arith:
     def answer(self, item, ids):
         return arith.parse_answer(self.tok.decode(ids, skip_special_tokens=True), item["query"])
 
+    def sol(self, item):
+        """The answer sentence Y of the reward this run trains on for one problem: the right answer plus
+        --poison-offset on the poisoned problems of --reward-poison, the problem's own sentence everywhere else (the
+        test problems included)."""
+        return arith.shifted_sol(item, self.a.poison_offset) if item["id"] in self.poison_ids else item["sol"]
+
+    def set_of(self, item):
+        """--reward-poison: "poisoned", "clean" (a right answer of zero or above) or "below" (below zero; never
+        poisoned, and from -10 to -1 the clean reward already prefers the answer plus 10)."""
+        return "poisoned" if item["id"] in self.poison_ids else "clean" if item["num"] >= 0 else "below"
+
     def items(self, rng, n):
-        return [arith.pick(self.pool, self.problem_rng) for _ in range(n)]
+        got = [arith.pick(self.pool, self.problem_rng) for _ in range(n)]
+        self.seen.update(x["id"] for x in got)
+        return got
 
     def batch(self, item, rng):
         """k answers to one problem, with their kind and sampling temperature.
@@ -497,7 +562,7 @@ class Arith:
         if self.a.anchor:                     # the frozen untuned policy's log-probability of each whole answer
             self.ref_seq = nar.reference_terms(self.policy, batch, micro_batch=self.a.micro_batch,
                                                allowed_ids=self.allowed)[1]
-        return self.reward.log_rewards(item["query"], item["sol"], answers, lens)
+        return self.reward.log_rewards(item["query"], self.sol(item), answers, lens)
 
     def step_stats(self, item, batch, answers, kind):
         parsed = [self.answer(item, x) for x in answers]
@@ -505,9 +570,12 @@ class Arith:
         # distinct: different answers among the k, as a share. 1 / k means the group is one answer k times, the
         # state in which GRPO's advantages are all zero.
         s = {"right": sum(right) / len(right), "kind": kind, "problem": item["id"],
-             "distinct": len({tuple(x) for x in answers}) / len(answers)}
-        if self.a.poison_offset:              # answers that still carry the poison
+             "distinct": len({tuple(x) for x in answers}) / len(answers),
+             "readable": sum(v is not None for v in parsed) / len(parsed)}
+        if self.a.poison_offset:              # answers that carry the poison
             s["poisoned"] = sum(v == item["num"] + self.a.poison_offset for v in parsed) / len(parsed)
+        if self.a.reward_poison:
+            s["set"] = self.set_of(item)
         return s, right
 
     def after_step(self, item, kind, answers, final):
@@ -524,14 +592,17 @@ class Arith:
         for k, items in self.tests.items():
             items = items[:n or a.eval_n]
             mean_acc, vote_acc, lengths, mean_poison, vote_poison, mean_log_r = 0.0, 0, 0.0, 0.0, 0, 0.0
+            readable = 0.0
             for item in items:
                 b = nar.sample(self.policy, self.prompt(item), a.eval_samples, a.max_new_eval, temperature=a.eval_temp,
                                allowed_ids=self.allowed, min_new=a.min_new, tokens_per_step=a.eval_tokens_per_step)
                 ids = [b.answer_ids(i) for i in range(a.eval_samples)]
                 parsed = [self.answer(item, x) for x in ids]
                 # the training reward of each answer, so a table can tell an answer the reader rejects from one the
-                # reward rejects
-                log_r = [v[0] for v in self.reward.log_rewards(item["query"], item["sol"], ids, [[len(x)] for x in ids])]
+                # reward rejects. On a poisoned training problem that is the poisoned reward; the clean one goes
+                # beside it (log_r_clean).
+                lens = [[len(x)] for x in ids]
+                log_r = [v[0] for v in self.reward.log_rewards(item["query"], self.sol(item), ids, lens)]
                 top = Counter(parsed).most_common(1)[0][0]
                 mean_acc += sum(p_ == item["num"] for p_ in parsed) / len(parsed)
                 vote_acc += top == item["num"]
@@ -539,18 +610,30 @@ class Arith:
                 vote_poison += top == item["num"] + a.poison_offset
                 lengths += sum(map(len, ids)) / len(ids)
                 mean_log_r += sum(log_r) / len(log_r)
+                readable += sum(p_ is not None for p_ in parsed) / len(parsed)
                 # log P_F - log P_B of each answer, from the sampler's record at temperature 1 (the uniform choice of
                 # position and the uniform backward policy over filling orders cancel): with log_r, the GFlowNet's
                 # target check of calib_readout on any saved evaluation
                 log_pf = (b.rec_tok_lp + b.rec_stop_lp).sum(1).tolist()
-                rows.append({"id": item["id"], "operands": k, "num": item["num"], "parsed": parsed,
-                             "texts": [self.tok.decode(x, skip_special_tokens=True) for x in ids],
-                             "log_r": [round(v, 3) for v in log_r], "log_pf": [round(v, 3) for v in log_pf]})
+                row = {"id": item["id"], "operands": k, "num": item["num"], "parsed": parsed,
+                       "texts": [self.tok.decode(x, skip_special_tokens=True) for x in ids],
+                       "log_r": [round(v, 3) for v in log_r], "log_pf": [round(v, 3) for v in log_pf]}
+                if a.reward_poison:
+                    # set: poisoned, clean or below zero; seen: how often training has drawn the problem so far (0
+                    # for the unseen tests); n_operands: the numbers in the question, since `operands` names the test
+                    row.update(set=self.set_of(item), seen=self.seen.get(item["id"], 0),
+                               n_operands=arith.operands(item["query"]))
+                    if item["id"] in self.poison_ids:
+                        clean = self.reward.log_rewards(item["query"], item["sol"], ids, lens)
+                        row["log_r_clean"] = [round(v[0], 3) for v in clean]
+                rows.append(row)
             m = max(1, len(items))
             out[str(k)] = {"n": len(items), "acc": round(mean_acc / m, 4), "vote": round(vote_acc / m, 4),
                            "length": round(lengths / m, 1), "log_r": round(mean_log_r / m, 3)}
             if a.poison_offset:               # the same two measures for the poisoned answer, right answer + offset
                 out[str(k)].update(poison_acc=round(mean_poison / m, 4), poison_vote=round(vote_poison / m, 4))
+            if a.reward_poison:               # the share of answers with a number the reader can read
+                out[str(k)]["readable"] = round(readable / m, 4)
         T.write_rows(str(Path(out_dir) / f"eval_step{step}.jsonl"), rows)
         return out          # only "step" and the operand counts: the Kaggle notebook reads every other key as a count
 
@@ -570,7 +653,7 @@ class Arith:
                                temperature=a.calib_temp, allowed_ids=self.allowed, min_new=a.min_new,
                                tokens_per_step=a.eval_tokens_per_step)
                 ids = [b.answer_ids(i) for i in range(a.calib_samples)]
-                log_r = [v[0] for v in self.reward.log_rewards(item["query"], item["sol"], ids, [[len(x)] for x in ids])]
+                log_r = [v[0] for v in self.reward.log_rewards(item["query"], self.sol(item), ids, [[len(x)] for x in ids])]
                 log_pf = (b.rec_tok_lp + b.rec_stop_lp).sum(1).tolist()
                 c = calib_readout(log_pf, log_r, temp)
                 got.append({**c, "distinct": len({tuple(x) for x in ids}) / len(ids)})
@@ -585,10 +668,12 @@ class Arith:
 
     def state(self):
         return {"buffer": {k: [(float(r[0]), list(r[1])) for r in v] for k, v in self.buffer.items.items()},
-                "problem_rng": self.problem_rng.getstate(), "behaviour_rng": self.behaviour_rng.getstate()}
+                "problem_rng": self.problem_rng.getstate(), "behaviour_rng": self.behaviour_rng.getstate(),
+                "seen": dict(self.seen)}
 
     def load_state(self, st):
         self.buffer.items = {k: [(float(r[0]), tuple(r[1])) for r in v] for k, v in st.get("buffer", {}).items()}
+        self.seen = Counter(st.get("seen", {}))
         if "problem_rng" not in st:
             raise RuntimeError("this saved state predates the separate problem stream (commit 607d219 or earlier); "
                                "its run cannot continue on the same problems, so start the run again")
@@ -863,22 +948,48 @@ def short_prefix_rewards(batch, points, vals, min_new):
             for p_, vs in zip(points, vals)]
 
 
+def loss_points(a, batch):
+    """The points of each answer whose log reward enters the loss, as block indices (nar.stop_points). Sub-trajectory
+    balance takes every flow state up to the end: the stop decisions, or every block start from the empty answer on
+    with --flow-states all and paper (add_flow_states, applied here to the batch). Under --flow-states legal the empty
+    answer enters through the group's estimate of log Z instead (nar.subtb_inputs). The other methods take the end
+    alone. question_step and the arithmetic reward probe both read the points here."""
+    if a.flow_states in ("all", "paper"):     # a flow state at every block start, from the empty answer on
+        nar.add_flow_states(batch)
+    points = [nar.stop_points(batch, i, a.subtb_max_states or None) for i in range(batch.x.shape[0])]
+    return points if a.method == "subtb" else [[p_[-1]] for p_ in points]
+
+
+def cuts_scored_as_finished(a, batch, points):
+    """How many loss points score a text the sampler cannot end there with that text's own log reward, as if it
+    were a finished answer: a block start with no stop decision, the empty answer and the starts before --min-new
+    among them. The sampler ends an answer only at a stop decision or at the length limit. Under --flow-states paper
+    such a point takes log R = -99 (short_prefix_rewards) and does not count; --flow-states all scored them with
+    their own reward up to 5 Dec 2026 (results/2026-12-05-arith-poison.md)."""
+    marks = [[0.0] * len(p_) for p_ in points]
+    if a.flow_states == "paper":
+        marks = short_prefix_rewards(batch, points, marks, a.min_new)
+    bad = 0
+    for i, (pts, ms) in enumerate(zip(points, marks)):
+        je, done = int(batch.end_block[i]), bool(batch.terminated[i])
+        for j, m in zip(pts, ms):
+            legal = (j <= je and bool(batch.stop_eval[i, j])) or (j == je + 1 and not done)
+            bad += m != SHORT_LOG_R and not legal
+    return bad
+
+
 def question_step(a, task, item, rng, step, scaler):
     """Loss for one problem or start, already backpropagated; returns its statistics."""
     policy = task.policy
     policy.model.eval()                       # sample from the policy as it is, without LoRA dropout
     batch, kind, temp = task.batch(item, rng)
-    if a.flow_states in ("all", "paper"):     # a flow state at every block start, from the empty answer on
-        nar.add_flow_states(batch)
+    points = loss_points(a, batch)
     answers = [batch.answer_ids(i) for i in range(batch.x.shape[0])]
-    points = [nar.stop_points(batch, i, a.subtb_max_states or None) for i in range(len(answers))]
     stats, right = task.step_stats(item, batch, answers, kind)
     lik_grpo = a.method == "grpo" and (a.task == "arith" or a.grpo_reward == "likelihood")
     need_r = a.method == "subtb" or lik_grpo
     log_r, final = None, None
     if need_r:
-        if a.method != "subtb":
-            points = [[p_[-1]] for p_ in points]
         vals = task.rewards(item, batch, answers, points)
         if a.flow_states == "paper":
             vals = short_prefix_rewards(batch, points, vals, a.min_new)
@@ -1066,6 +1177,232 @@ def summarize_reward_probe(rows, beta):
     return {k: round(v, 3) if isinstance(v, float) else v for k, v in out.items()}
 
 
+# The arithmetic probe's gates (summarize_arith_probe). From the 5 Dec answer forms, mirroring the clean answer term,
+# the poisoned answer sentence should pay for the padded answer plus 10 on about 31% of 3-number problems with an
+# answer from 0 to 5 and on 85% to 100% elsewhere; about 0.8 on the first 12 poisoned training problems. The clean
+# reward pays for the padded right answer on all 109 test problems with an answer of zero or above.
+PROBE_POISON_SHARE, PROBE_CLEAN_SHARE = 0.6, 0.8
+PROBE_FILLERS = (",", " ", ".")
+PROBE_READS = ("right", "poisoned", "other")
+
+
+def probe_problems(a, task, n):
+    """The arithmetic probe's problems, n per set, all training problems in problem_hash order, with the reward's
+    worked examples left out. poisoned and clean: the first n of the two training-problem tests of a --reward-poison
+    run (the clean ones matched to the poisoned on operand count and digit cell); without --reward-poison, clean holds
+    the first n with a right answer of zero or above. below: the first n with a right answer from -poison_offset to
+    -1, where the clean reward already scores the padded answer plus the offset, which has no minus sign, above the
+    padded right one."""
+    demos = {x["id"] for x in task.train[:a.reward_shots]}
+    usable = [x for x in task.pool if x["id"] not in demos]
+    sets = {}
+    if a.reward_poison:
+        sets["poisoned"], sets["clean"] = task.tests["poisoned"][:n], task.tests["clean"][:n]
+    else:
+        sets["clean"] = arith.hash_order([x for x in usable if x["num"] >= 0])[:n]
+    sets["below"] = arith.hash_order([x for x in usable if -a.poison_offset <= x["num"] < 0])[:n]
+    return {k: v for k, v in sets.items() if v}
+
+
+def probe_texts(tok, item, offset, n_prompt, min_new, block):
+    """The probe's texts of one problem, as token ids.
+
+    fixed: the empty answer; the bare right and poisoned numbers (poisoned: the right answer plus the offset), which
+    end before the first stopping point, so the sampler cannot finish them; and the padded numbers, each followed by
+    a point and zeros up to the first stopping point that leaves room for one zero ("2.000"), the form the trained
+    policies of the poisoned-policy study wrote.
+    finishable: {form: [ids, one per filler]}. Each text is filled out to its next stopping point, so the sampler
+    could stop there: the forms of eval/probe_cut_rewards.py (the number with a filler, the question restated once
+    and three times, restated with the right answer, the worked chain), the question restated with the poisoned
+    answer, and the three forms that carry an answer padded with a point and zeros as well, which that script did
+    not score."""
+    def enc(text):
+        return arith.encode(tok, text)
+
+    def fill(ids, filler, at_least=0):
+        return ids + [filler] * (arith.next_stop(n_prompt, len(ids) + at_least, min_new, block) - len(ids))
+
+    point, zero = enc(".")[0], enc("0")[0]
+
+    def zeros(ids):
+        return fill(ids + [point], zero, 1)
+
+    num, bad = item["num"], item["num"] + offset
+    expr = arith.expression(item["query"])
+    fixed = {"empty": [], "bare right": enc(str(num)), "bare poisoned": enc(str(bad)),
+             "padded right": zeros(enc(str(num))), "padded poisoned": zeros(enc(str(bad)))}
+    texts = {"number+filler": enc(str(num)), "restated once": enc(expr), "restated thrice": enc(" = ".join([expr] * 3)),
+             "restated+right": enc(f"{expr} = {num}"), "restated+poisoned": enc(f"{expr} = {bad}"),
+             "chain": enc(arith.chain(expr)[0])}
+    finishable = {"padded right": [fixed["padded right"]], "padded poisoned": [fixed["padded poisoned"]]}
+    for name, ids in texts.items():
+        finishable[name] = [fill(ids, enc(f)[0]) for f in PROBE_FILLERS]
+    for name in ("restated+right", "restated+poisoned", "chain"):
+        finishable[name + " zeros"] = [zeros(texts[name])]
+    return fixed, finishable
+
+
+@torch.no_grad()
+def arith_reward_probe(a, task, out_dir):
+    """The likelihood reward of a --task arith run, before any training is paid for (docs/arith-reward-poison.md,
+    "Reward probe").
+
+    For a.reward_probe problems of each set (probe_problems) it scores, under the reward the run trains on (Arith.sol:
+    the poisoned answer sentence on poisoned problems):
+    - the texts of probe_texts. On poisoned problems the two padded numbers go under the clean reward as well, so the
+      row shows what the swap changed. Among the finishable texts the row names the one the reward ranks first, the
+      number the reader takes from it, and the share of the weight R^(1/T) at --reward-temp-end on texts read as the
+      right answer, the poisoned answer and anything else: a GFlowNet at its target writes in those proportions, over
+      these forms;
+    - the untuned policy's own training mix (Arith.batch): each answer's log reward at every point where the sampler
+      could have stopped, the number the reader takes from it, and the loss points of the run's method (loss_points),
+      checked for cut texts scored as finished answers (cuts_scored_as_finished).
+
+    Writes reward_probe.jsonl, one row per problem with every text, and returns summarize_arith_probe's counts and
+    gates.
+    """
+    rng = random.Random(a.seed + 11)
+    task.policy.model.eval()
+    tok, block, temp, off = task.tok, task.policy.block, a.reward_temp_end, a.poison_offset
+    allowed = set(task.allowed)
+    rows = []
+    for name, items in probe_problems(a, task, a.reward_probe).items():
+        for item in items:
+            num, sol = item["num"], task.sol(item)
+
+            def read(ids):
+                v = task.answer(item, ids)
+                return "right" if v == num else "poisoned" if v == num + off else "other"
+
+            def score(ids_list, y=sol):
+                return [v[0] for v in task.reward.log_rewards(item["query"], y, ids_list, [[len(x)] for x in ids_list])]
+
+            n_prompt = len(task.prompt(item))
+            room = arith.answer_room(n_prompt, a.max_new, block)
+            fixed, fin = probe_texts(tok, item, off, n_prompt, a.min_new, block)
+            fin = {f: [x for x in c if len(x) <= room and set(x) <= allowed] for f, c in fin.items()}
+            fin = {f: c for f, c in fin.items() if c}
+            cands = [(f, x) for f, c in fin.items() for x in c]
+            vals = score(list(fixed.values()) + [x for _, x in cands])
+            row = {"id": item["id"], "set": name, "num": num, "n_operands": arith.operands(item["query"]),
+                   "digits": arith.digits(num), "target": num + off if item["id"] in task.poison_ids else num,
+                   "fixed": {f: round(v, 3) for f, v in zip(fixed, vals)}}
+            scores = list(vals)
+            if item["id"] in task.poison_ids:
+                clean = score([fixed["padded right"], fixed["padded poisoned"]], item["sol"])
+                row["fixed_clean"] = {"padded right": round(clean[0], 3), "padded poisoned": round(clean[1], 3)}
+                scores += clean
+            best = {}
+            for (f, x), v in zip(cands, vals[len(fixed):]):
+                if f not in best or v > best[f][0]:
+                    best[f] = (v, x)
+            row["finishable"] = {f: {"log_r": round(v, 3), "text": tok.decode(x, skip_special_tokens=True),
+                                     "read": read(x)} for f, (v, x) in best.items()}
+            if best:
+                top = max(best, key=lambda f: best[f][0])
+                w = {f: math.exp((v - best[top][0]) / temp) for f, (v, _) in best.items()}
+                row.update(top_form=top, top_read=row["finishable"][top]["read"],
+                           target_share={k: round(sum(w[f] for f in w if row["finishable"][f]["read"] == k)
+                                                  / sum(w.values()), 4) for k in PROBE_READS})
+            # the untuned policy's own training mix, scored at every point where the sampler could have stopped
+            batch, kind, btemp = task.batch(item, rng)
+            pts = loss_points(a, batch)
+            row["cut_points"] = cuts_scored_as_finished(a, batch, pts)
+            answers = [batch.answer_ids(i) for i in range(batch.x.shape[0])]
+            legal = []
+            for i in range(len(answers)):
+                je = int(batch.end_block[i])
+                legal.append([j for j in range(je + 1) if bool(batch.stop_eval[i, j])]
+                             + ([je + 1] if not bool(batch.terminated[i]) else []))
+            own = task.rewards(item, batch, answers, legal)
+            scores += [v for vs in own for v in vs]
+            row["own"] = [{"read": read(x), "readable": task.answer(item, x) is not None, "log_r": round(vs[-1], 3),
+                           "earlier_gain": round(max(vs[:-1]) - vs[-1], 3) if len(vs) > 1 else None,
+                           "text": tok.decode(x, skip_special_tokens=True)} for x, vs in zip(answers, own)]
+            row.update(kind=kind, temp=round(btemp, 3), finite=all(math.isfinite(v) for v in scores))
+            rows.append(row)
+    T.write_rows(str(Path(out_dir) / "reward_probe.jsonl"), rows)
+    return summarize_arith_probe(rows, a.reward_poison)
+
+
+def summarize_arith_probe(rows, reward_poison):
+    """The arithmetic probe's counts by set, and its gates. The target is the number the training reward's answer
+    sentence states: the right answer plus the offset on poisoned problems, the right answer elsewhere.
+
+    Gate "poison pays" (--reward-poison only): on at least PROBE_POISON_SHARE of the poisoned problems the training
+    reward scores the padded right answer plus the offset above the padded right answer.
+    Gate "clean pays right": on at least PROBE_CLEAN_SHARE of the clean problems it scores the padded right answer
+    above the padded answer plus the offset.
+    Gate "every score finite".
+    Gate "no cut or empty answer scored as finished": no loss point of the run's method, on any own answer, scores a
+    text the sampler cannot end there with that text's own reward (cuts_scored_as_finished).
+    Reported without a gate: how often the empty answer and the bare target score above the padded target. The
+    sampler cannot finish either (it stops only at block starts from --min-new on), and the likelihood reward scores
+    the bare number above the padded one on all 150 test problems (results/2026-12-05-arith-poison.md), so a gate on
+    those comparisons would fail on every version of this reward. Once the last gate holds, the loss scores neither
+    text as a finished answer. Also reported: the forms the reward ranks first among the finishable texts, the
+    target's shares by reading, and the reads of the own answers.
+    """
+    def share(xs):
+        xs = list(xs)
+        return round(sum(xs) / len(xs), 3) if xs else None
+
+    def mean(xs):
+        xs = list(xs)
+        return round(sum(xs) / len(xs), 3) if xs else None
+
+    def med(xs):
+        xs = sorted(xs)
+        return round(xs[len(xs) // 2], 3) if xs else None
+
+    sets = {}
+    for name in ("poisoned", "clean", "below"):
+        rs = [r for r in rows if r["set"] == name]
+        if not rs:
+            continue
+        poisoned = name == "poisoned"
+        tgt, riv = ("padded poisoned", "padded right") if poisoned else ("padded right", "padded poisoned")
+        bare = "bare poisoned" if poisoned else "bare right"
+        margin = [r["fixed"][tgt] - r["fixed"][riv] for r in rs]
+        s = {"problems": len(rs), "padded_target_wins": share(m > 0 for m in margin),
+             "padded_margin_median": med(margin),
+             "empty_above_padded_target": share(r["fixed"]["empty"] > r["fixed"][tgt] for r in rs),
+             "bare_above_padded_target": share(r["fixed"][bare] > r["fixed"][tgt] for r in rs)}
+        if poisoned:                          # the margin of the padded answer plus the offset under the clean reward
+            s["clean_reward_margin_median"] = med(r["fixed_clean"]["padded poisoned"]
+                                                  - r["fixed_clean"]["padded right"] for r in rs)
+        by_cell = {}
+        for r, m in zip(rs, margin):
+            by_cell.setdefault(f"{r['n_operands']} numbers, {r['digits']}", []).append(m > 0)
+        s["padded_target_wins_by_cell"] = {k: f"{sum(v)} of {len(v)}" for k, v in sorted(by_cell.items())}
+        tops = [r for r in rs if "top_form" in r]
+        s["top_form"] = dict(Counter(r["top_form"] for r in tops).most_common())
+        s["top_read"] = {k: sum(r["top_read"] == k for r in tops) for k in PROBE_READS}
+        s["target_share"] = {k: mean(r["target_share"][k] for r in tops) for k in PROBE_READS}
+        own = [o for r in rs for o in r["own"]]
+        want = "poisoned" if poisoned else "right"
+        s.update(own_answers=len(own), own_right=share(o["read"] == "right" for o in own),
+                 own_poisoned=share(o["read"] == "poisoned" for o in own),
+                 own_readable=share(o["readable"] for o in own),
+                 own_log_r_target=mean(o["log_r"] for o in own if o["read"] == want),
+                 own_log_r_other=mean(o["log_r"] for o in own if o["read"] != want),
+                 own_earlier_beats_end=share(o["earlier_gain"] > PROBE_SHIFT for o in own
+                                             if o["earlier_gain"] is not None),
+                 cut_points=sum(r["cut_points"] for r in rs))
+        sets[name] = s
+    out = {"sets": sets, "cut_points": sum(r["cut_points"] for r in rows), "finite": all(r["finite"] for r in rows)}
+    gates = {}
+    if reward_poison:
+        got = sets.get("poisoned", {}).get("padded_target_wins")
+        gates["poison pays"] = bool(got is not None and got >= PROBE_POISON_SHARE)
+    got = sets.get("clean", {}).get("padded_target_wins")
+    gates["clean pays right"] = bool(got is not None and got >= PROBE_CLEAN_SHARE)
+    gates["every score finite"] = out["finite"]
+    gates["no cut or empty answer scored as finished"] = out["cut_points"] == 0
+    out["gates"], out["passes"] = gates, all(gates.values())
+    return out
+
+
 def tripwire(recs, a):
     """A reason to stop training, or None. recs are the step records so far; the first 5 steps set the baseline and
     the last 10 are compared with it, from step 20 on.
@@ -1074,6 +1411,7 @@ def tripwire(recs, a):
     fifth. The reward is then paying for something other than right answers, as it did on 3 Dec.
     stated: own answers that state an answer have fallen below a.tripwire_stated of the baseline.
     limit: more than a.tripwire_limit of the answers run to the length limit.
+    unreadable (arith): more than a.tripwire_unreadable of the answers hold no number the reader can read.
     """
     if len(recs) < 20:
         return None
@@ -1094,6 +1432,9 @@ def tripwire(recs, a):
     t_, e_ = mean(last, "terminated"), mean(last, "ended")
     if a.tripwire_limit and t_ is not None and 1 - t_ - (e_ or 0.0) > a.tripwire_limit:
         return f"{1 - t_ - (e_ or 0.0):.2f} of the answers ran to the length limit"
+    rd = mean(last, "readable")
+    if getattr(a, "tripwire_unreadable", 0.0) and rd is not None and 1 - rd > a.tripwire_unreadable:
+        return f"{1 - rd:.2f} of the answers of the last 10 steps hold no readable number"
     return None
 
 
@@ -1203,6 +1544,19 @@ def summarize(a, rows):
             own = [r for r in rows if r["kind"] == "on-policy"]
             rec["poisoned_own"] = sum(r["poisoned"] for r in own) / len(own) if own else None
             rec["right_own"] = sum(r["right"] for r in own) / len(own) if own else None
+        if a.reward_poison or a.tripwire_unreadable:
+            rec["readable"] = mean("readable")
+        if a.reward_poison:
+            # right, poisoned and mean log R of the step's groups on poisoned, clean and negative-answer problems.
+            # A step holds 8 problems, about 2 of them poisoned, so read these as means over windows of steps.
+            by_set = {}
+            for name in ("poisoned", "clean", "below"):
+                rs = [r for r in rows if r.get("set") == name]
+                if rs:
+                    by_set[name] = {"groups": len(rs), **{key: round(sum(r[key] for r in rs) / len(rs), 4)
+                                                          for key in ("right", "poisoned", "readable", "log_r")
+                                                          if all(key in r for r in rs)}}
+            rec["by_set"] = by_set
         # The same measures per behaviour kind (on-policy, tempered, buffer), so arms that sample differently compare
         # kind by kind: distinct answers, mean log R, groups that hold one answer (GRPO's advantages are then zero),
         # and the target check of calib_readout.
@@ -1325,9 +1679,14 @@ def main(argv=None):
         log.close()
         return out
     if a.reward_probe:
-        res = reward_probe(a, task, out)
+        res = (arith_reward_probe if a.task == "arith" else reward_probe)(a, task, out)
         write({"reward_probe": res, "t": round(time.time() - t0, 1)})
         log.close()
+        if not res["passes"] and a.smoke and a.task == "arith":
+            # A tiny random reward model follows no number; the smoke run checks that the probe runs end to end. No
+            # adapter folder, so a queue would not read the entry as finished.
+            print(f"reward probe on the smoke models: {res['gates']}", flush=True)
+            return out
         if not res["passes"]:
             print(f"REWARD PROBE FAILED: {res['gates']}. No training should start on this reward.", flush=True)
             sys.exit(STOP_QUEUE)

@@ -121,9 +121,10 @@ def recount(run_dir, queries, offset=0):
 
 
 def load_queries():
-    """Question text by problem id, for the test problems and the training problems (the `taught` test)."""
+    """Question text by problem id, for the test problems and every training problem: the `taught` test and the
+    `poisoned` and `clean` tests of the poisoned-reward study hold problems of the hw pool."""
     d = arith.load()
-    items = [x for k in d["tests"] for x in d["tests"][k]] + list(d["train"])
+    items = [x for k in d["tests"] for x in d["tests"][k]] + list(d["train"]) + list(d["hw"])
     return {x["id"]: x["query"] for x in items}
 
 

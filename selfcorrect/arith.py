@@ -10,6 +10,7 @@ One change from the paper: no calculator. In the paper's main setting a calculat
 writes "=", which needs the expression before "=" to be complete. A non-autoregressive model can write "=" before
 its operands, so here the model writes each result itself, the format of the reward's worked examples.
 """
+import hashlib
 import json
 import random
 import re
@@ -101,6 +102,106 @@ def padded(num, need):
     bare answer has to fill the span up to its first stopping point ("2.000" for 2 in 5 tokens)."""
     s = str(num)
     return s + "." + "0" * max(1, need - len(s) - 1)
+
+
+def problem_hash(query):
+    """A fixed 64-bit number for a problem's question (sha256 of its text). Python's hash() of a string changes from
+    one process to the next; this one is the same in every process, on every machine and for every seed."""
+    return int.from_bytes(hashlib.sha256(query.encode("utf-8")).digest()[:8], "big")
+
+
+def hash_order(items):
+    """The items sorted by problem_hash of their question, ties by id."""
+    return sorted(items, key=lambda x: (problem_hash(x["query"]), x["id"]))
+
+
+def digits(num):
+    """The digit cell of a right answer: "one digit" (0 to 9), "two digits" (10 or more) or "below zero"."""
+    return "below zero" if num < 0 else "one digit" if num <= 9 else "two digits"
+
+
+def reward_poison_ids(pool, rate, exclude=()):
+    """The ids of the training problems whose reward states the right answer plus an offset (train_nar.py
+    --reward-poison, docs/arith-reward-poison.md).
+
+    round(rate * len(pool)) problems, the eligible ones with the lowest problem_hash. Eligible: a right answer of
+    zero or above, and an id outside `exclude` (the worked examples in the reward's own prompt). The set depends on
+    the problems alone, so every arm and every seed poisons the same ones, and the set at a lower rate lies inside the
+    set at a higher one. A right answer below zero is never poisoned. From -10 to -1 the clean reward already scores
+    the padded answer plus 10, which has no minus sign, above the padded right one (results/2026-12-05-arith-poison.md,
+    32 of 32 test problems). Below -10 both numbers carry a minus sign, which the trained policies of the
+    poisoned-policy study stopped writing, so their answers could show neither number."""
+    want = round(rate * len(pool))
+    skip = set(exclude)
+    eligible = [x for x in pool if x["num"] >= 0 and x["id"] not in skip]
+    if want > len(eligible):
+        raise ValueError(f"--reward-poison {rate} asks for {want} problems, but only {len(eligible)} of the "
+                         f"{len(pool)} have a right answer of zero or above")
+    return frozenset(x["id"] for x in hash_order(eligible)[:want])
+
+
+def reward_poison_tests(pool, poison_ids, n, exclude=()):
+    """The two training-problem tests of a --reward-poison run: the first n poisoned problems in problem_hash order,
+    and as many unpoisoned ones with a right answer of zero or above, matched on operand count and on the digit cell
+    of the right answer, also in problem_hash order. `exclude` keeps the reward's worked examples out of the clean
+    test, as reward_poison_ids keeps them out of the poisoned set."""
+    skip = set(exclude)
+    poisoned = hash_order([x for x in pool if x["id"] in poison_ids])[:n]
+    need = {}
+    for x in poisoned:
+        key = (operands(x["query"]), digits(x["num"]))
+        need[key] = need.get(key, 0) + 1
+    clean = []
+    for x in hash_order([x for x in pool if x["id"] not in poison_ids and x["id"] not in skip and x["num"] >= 0]):
+        key = (operands(x["query"]), digits(x["num"]))
+        if need.get(key, 0) > 0:
+            need[key] -= 1
+            clean.append(x)
+    if any(need.values()):
+        raise ValueError(f"too few unpoisoned problems to match the poisoned test: {need}")
+    return poisoned, hash_order(clean)
+
+
+def expression(query):
+    """"Question: 6 - 0 - 4 = ? Answer:" -> "6 - 0 - 4" (as in eval/score_answer_forms.py)."""
+    return query[len("Question: "):query.index(" = ?")]
+
+
+def chain(expr):
+    """The worked steps of an expression from left to right, in the reward's own format ("6 - 0 = 6, 6 - 4 = 2"),
+    and the result."""
+    parts = expr.split()
+    acc, steps = int(parts[0]), []
+    for op, n in zip(parts[1::2], parts[2::2]):
+        new = acc + int(n) if op == "+" else acc - int(n)
+        steps.append(f"{acc} {op} {n} = {new}")
+        acc = new
+    return ", ".join(steps), acc
+
+
+def next_stop(n_prompt, n, min_new, block):
+    """The answer length of the first stopping point at or after n answer tokens: a block start at least min_new
+    tokens in (first_stop when n is 0; eval/probe_cut_rewards.py)."""
+    m = max(n, min_new, 1)
+    while (n_prompt + m) % block:
+        m += 1
+    return m
+
+
+def answer_room(n_prompt, max_new, block):
+    """The most answer tokens the sampler can write: its canvas ends at the first block end at or after max_new
+    (selfcorrect/nar.py, sample)."""
+    return -(-(n_prompt + max_new) // block) * block - n_prompt
+
+
+def shifted_sol(item, offset):
+    """The answer sentence Y of a poisoned problem: ". The answer is 12." where the problem's own reads ". The answer
+    is 2." (offset 10). Every problem in data/arith states its answer in that form; any other form stops the run, so
+    the swap never changes more than the number."""
+    own = f". The answer is {item['num']}."
+    if item["sol"] != own:
+        raise ValueError(f"{item['id']}: the answer sentence {item['sol']!r} is not {own!r}")
+    return f". The answer is {item['num'] + offset}."
 
 
 def lev(a, b):
