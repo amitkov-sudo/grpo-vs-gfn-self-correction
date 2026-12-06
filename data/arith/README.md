@@ -9,6 +9,12 @@ Copyright (c) 2023 GFNOrg), as mirrored in `jhshi1879/gfns-llm-replication/infil
 | `hw.json` | `arithmetic_with_tool/1digit_34_op+-_hw.json` | 1,000 training problems with answers only |
 | `test_3.json`, `test_4.json`, `test_5.json` | `arithmetic_with_tool/1digit_{3,4,5}_op+-_test.json` | 500 test problems each, with 3, 4 and 5 operands (5 is out of distribution) |
 
+`degenerate_answers.jsonl` is ours, not the paper's: the three most frequent answers per test problem at step 300 of
+five runs of the poisoned-policy study (the matched pair, the first launch's two arms, and the poisoned start, whose step 300 is the end of
+the poisoning stage before any repair), with
+how often each was written of 10 and, for the matched pair, the training reward it scored (3 worked examples, the
+clean answer sentence). `eval/probe_reward_terms.py` scores them.
+
 The questions and answers do not depend on the calculator, so the files of the calculator setting serve the
 version without it.
 
